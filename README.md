@@ -46,6 +46,60 @@ live done: (None,)
 archive done: ((('sensor', 256, 256),),)
 ```
 
+## Moving a cold tick range into an archive database
+
+`MetricStore.begin_move(target, start_tick, stop_tick)` registers a half-open interval `[start_tick, stop_tick)` for migration to a different local SQLite file. The target must already be an initialized, empty `MetricStore` database keeping the same `metrics(tick, source, value)` table and `(tick, source)` primary key. Registration only writes a `metric_move` record into the original database; no metric moves until `advance_move(limit)` is called. `limit` is between 1 and 256 and the call returns a `MoveResult(touched, done)`: `touched` counts distinct logical keys changed across both files during that step (a moved key counts once), and `done` becomes true once no in-range key remains in the original database.
+
+Each step attaches the archive to the original connection and moves up to `limit` keys inside one SQLite transaction, so both files always commit or roll back together and earlier steps stay committed after a failure. The migration record is durable: a freshly created `MetricStore` on the original path discovers it, and any `MetricStore` instance — even one created before registration — keeps working while the move is in progress. `Record` writes are routed by tick (in-range keys go to the archive, out-of-range keys stay in the original), duplicate keys in either file still raise `sqlite3.IntegrityError`, and `Totals` merges both files so each logical key is counted exactly once. If the archive file is temporarily unavailable, `run` and `advance_move` fail with `sqlite3.Error` without creating an empty archive or partially writing the original database. A registered original database rejects new `MetricScheduler` instances; an archive database does not.
+
+```python
+import shutil
+import sqlite3
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from budget_db import MetricStore, Record, Totals
+
+with TemporaryDirectory() as tmp:
+    original = Path(tmp) / 'metrics.db'
+    archive = Path(tmp) / 'archive.db'
+    store = MetricStore(original)          # instance kept across registration
+    MetricStore(archive)                   # caller initializes an empty target
+    store.run([Record(10, 'alpha', 3), Record(10, 'beta', 2), Record(30, 'alpha', 7)],
+              budget=10_000)
+
+    store.begin_move(archive, 10, 20)      # only records the migration
+    while True:
+        step = store.advance_move(64)      # move a small slice between batches
+        print('step:', step)
+        if step.done:
+            break
+
+    # Late in-range data still lands in the archive; Totals spans both files.
+    print(store.run([Record(12, 'alpha', 5), Totals(10)], budget=10_000))
+
+    # Simulate an archive outage: failures keep their sqlite3 error class.
+    hidden = Path(tmp) / 'archive.db.hidden'
+    shutil.move(str(archive), str(hidden))
+    try:
+        store.advance_move(1)
+    except sqlite3.Error as error:
+        print('archive unavailable:', type(error).__name__)
+    shutil.move(str(hidden), str(archive))
+
+    # A new instance resumes from the persisted record and reads the same data.
+    print(MetricStore(original).run([Totals(0)], budget=10_000))
+```
+
+Expected output:
+
+```text
+step: MoveResult(touched=2, done=True)
+(None, (('alpha', 3, 15), ('beta', 1, 2)))
+archive unavailable: OperationalError
+((('alpha', 3, 15), ('beta', 1, 2)),)
+```
+
 ## Run locally
 
 Requires Python 3.9+ with its standard-library SQLite module. The demo uses 256 synthetic measurements in a temporary SQLite database. An aggregation exhausts its budget after the preceding insert completes. A new connection verifies the rollback, and a retry commits a new value. The demo then schedules a 32,768-row summary across rounds: it pauses, lets a short write commit, resumes after a top-up, and prints the delivered rows, charged callbacks and peak Python memory growth.

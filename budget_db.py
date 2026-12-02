@@ -1,7 +1,9 @@
 """Run typed metric batches with a SQLite VM progress budget."""
+import os
 import re
 import sqlite3
 import threading
+import urllib.parse
 from collections import deque
 from contextlib import closing
 from dataclasses import dataclass
@@ -27,12 +29,159 @@ class Totals:
     since: int
 
 
+@dataclass(frozen=True)
+class MoveResult:
+    """Outcome of one advance_move() step.
+
+    touched is the number of distinct logical keys changed in either metrics
+    table during this step; a key moved from the original database to the
+    archive counts once. done is True once no in-range key remains in the
+    original database.
+    """
+    touched: int
+    done: bool
+
+
+_INT64_MAX = (1 << 63) - 1
+_MAX_CREDIT = 2_000_000
+_MAX_VALUE = 1_000_000_000
+_MAX_SOURCE_BYTES = 64
+_MAX_QUEUE = 32
+_MAX_BATCH_OPS = 16
+_MAX_MOVE_LIMIT = 256
+_TENANT_NAME = re.compile(r'[A-Za-z0-9_-]{1,16}')
+
+_CREATE_METRICS_SQL = ('CREATE TABLE IF NOT EXISTS metrics (tick INTEGER NOT NULL, source TEXT NOT NULL, '
+                       'value INTEGER NOT NULL, PRIMARY KEY (tick, source))')
+_MOVE_TABLE_SQL = ('CREATE TABLE IF NOT EXISTS metric_move (id INTEGER PRIMARY KEY CHECK (id = 1), '
+                   'archived_to TEXT NOT NULL, start_tick INTEGER NOT NULL, stop_tick INTEGER NOT NULL)')
+
+
+def _rw_uri(path):
+    """A read-write SQLite URI that refuses to create a missing file."""
+    return 'file:' + urllib.parse.quote(os.path.abspath(path), safe='') + '?mode=rw'
+
+
+def _attach_archive(db, archived_to):
+    """Attach the archive under a schema name not already used by this connection."""
+    existing = {row[1] for row in db.execute('PRAGMA database_list')}
+    name = 'archive'
+    suffix = 2
+    while name in existing:
+        name = 'archive%d' % suffix
+        suffix += 1
+    db.execute('ATTACH DATABASE ? AS %s' % name, (_rw_uri(archived_to),))
+    return name
+
+
+def _load_move(db):
+    """Return the single migration row (archived_to, start, stop), or None."""
+    row = db.execute('SELECT archived_to, start_tick, stop_tick FROM metric_move').fetchone()
+    if row is None:
+        return None
+    return row[0], row[1], row[2]
+
+
+def _read_move(path):
+    """Open the original database read-only-ish to read its migration record."""
+    with closing(sqlite3.connect(path, timeout=2)) as db, db:
+        try:
+            return _load_move(db)
+        except sqlite3.OperationalError:
+            return None
+
+
+def _validate_empty_metrics_target(target):
+    """Check the archive candidate: metrics table with the original schema and no rows."""
+    with closing(sqlite3.connect(target, timeout=2)) as db, db:
+        columns = db.execute('PRAGMA table_info(metrics)').fetchall()
+        if [(column[1], column[2], column[5]) for column in columns] != [
+                ('tick', 'INTEGER', 1), ('source', 'TEXT', 2), ('value', 'INTEGER', 0)]:
+            raise ValueError('target must keep the metrics table schema and (tick, source) primary key')
+        if db.execute('SELECT COUNT(*) FROM metrics').fetchone()[0] != 0:
+            raise ValueError('target metrics table must be empty')
+        try:
+            existing = db.execute('SELECT COUNT(*) FROM metric_move').fetchone()[0]
+        except sqlite3.OperationalError:
+            existing = 0
+        if existing:
+            raise ValueError('target database already participates in a migration')
+
+
 class MetricStore:
     def __init__(self, path):
         self.path = path
         with closing(sqlite3.connect(path, timeout=2)) as db, db:
-            db.execute('CREATE TABLE IF NOT EXISTS metrics (tick INTEGER NOT NULL, source TEXT NOT NULL, '
-                       'value INTEGER NOT NULL, PRIMARY KEY (tick, source))')
+            db.execute(_CREATE_METRICS_SQL)
+
+    def begin_move(self, target, start_tick, stop_tick):
+        """Register [start_tick, stop_tick) for migration into a separate file.
+
+        Only the migration record is written; metrics rows start moving on the
+        first advance_move() call. Registration fails (ValueError) and leaves
+        both databases untouched on invalid arguments or a store that does not
+        qualify.
+        """
+        if type(start_tick) is not int or type(stop_tick) is not int:
+            raise ValueError('move bounds must be integers')
+        if not (0 <= start_tick < stop_tick <= _INT64_MAX):
+            raise ValueError('require 0 <= start_tick < stop_tick <= 2**63-1')
+        if not isinstance(target, (str, bytes, os.PathLike)):
+            raise ValueError('target must be a local file path')
+        target_path = os.path.abspath(os.fspath(target))
+        if os.path.abspath(os.fspath(self.path)) == target_path:
+            raise ValueError('target must differ from the original database')
+        if _read_move(self.path) is not None:
+            raise ValueError('a migration is already registered for this database')
+        if not os.path.isfile(target_path):
+            raise ValueError('target must be an existing initialized MetricStore database')
+        _validate_empty_metrics_target(target)
+        if _read_move(target_path) is not None:
+            raise ValueError('target database already participates in a migration')
+        with closing(sqlite3.connect(self.path, timeout=2)) as db, db:
+            db.execute(_MOVE_TABLE_SQL)
+            db.execute('INSERT INTO metric_move (id, archived_to, start_tick, stop_tick) VALUES (1, ?, ?, ?)',
+                       (target_path, start_tick, stop_tick))
+
+    def advance_move(self, limit):
+        """Move up to limit in-range keys from the original database to the archive.
+
+        Both files change inside one transaction; any SQLite error rolls the
+        step (including its progress bookkeeping) back while earlier steps stay
+        committed. Returns a MoveResult. Raises ValueError when no migration is
+        registered or limit is outside 1..256 (booleans rejected).
+        """
+        if type(limit) is not int or not 1 <= limit <= _MAX_MOVE_LIMIT:
+            raise ValueError('limit must be an integer between 1 and 256')
+        move = _read_move(self.path)
+        if move is None:
+            raise ValueError('no migration is registered for this database')
+        archived_to, start_tick, stop_tick = move
+        with closing(sqlite3.connect(self.path, timeout=2)) as db:
+            # ATTACH happens in autocommit: a missing archive fails here with
+            # sqlite3.OperationalError before any write is possible.
+            schema = _attach_archive(db, archived_to)
+            moved = []
+            try:
+                db.execute('BEGIN IMMEDIATE')
+                cursor = db.execute(
+                    'SELECT tick, source, value FROM main.metrics '
+                    'WHERE tick >= ? AND tick < ? ORDER BY tick, source LIMIT ?',
+                    (start_tick, stop_tick, limit))
+                rows = cursor.fetchall()
+                for tick, source, value in rows:
+                    db.execute('INSERT INTO %s.metrics VALUES (?, ?, ?)' % schema, (tick, source, value))
+                    moved.append((tick, source))
+                for tick, source in moved:
+                    db.execute('DELETE FROM main.metrics WHERE tick = ? AND source = ?', (tick, source))
+                pending = db.execute(
+                    'SELECT 1 FROM main.metrics WHERE tick >= ? AND tick < ? LIMIT 1',
+                    (start_tick, stop_tick)).fetchone()
+                db.commit()
+            except BaseException:
+                db.rollback()
+                raise
+        return MoveResult(len(moved), pending is None)
 
     def run(self, operations, *, budget, cancel=None):
         if type(budget) is not int or budget < 1:
@@ -45,7 +194,13 @@ class MetricStore:
                     raise ValueError('invalid metric')
             elif not isinstance(op, Totals) or type(op.since) is not int or op.since < 0:
                 raise ValueError('invalid operation')
+        move = _read_move(self.path)
         with closing(sqlite3.connect(self.path, timeout=2)) as db, db:
+            archive_schema = None
+            if move is not None:
+                # Fails with sqlite3.Error (never creates an empty archive)
+                # before the transaction starts, so no local write remains.
+                archive_schema = _attach_archive(db, move[0])
             results = []
             used = 0
             reason = ''
@@ -67,11 +222,23 @@ class MetricStore:
             try:
                 for op in operations:
                     if isinstance(op, Record):
-                        db.execute('INSERT INTO metrics VALUES (?,?,?)', (op.tick, op.source, op.value))
+                        if move is not None:
+                            self._insert_split(db, move, op, archive_schema)
+                        else:
+                            db.execute('INSERT INTO metrics VALUES (?,?,?)', (op.tick, op.source, op.value))
                         results.append(None)
                     else:
-                        rows = db.execute('SELECT source, COUNT(*), SUM(value) FROM metrics WHERE tick>=? '
-                                          'GROUP BY source ORDER BY source', (op.since,))
+                        if move is not None:
+                            rows = db.execute(
+                                'SELECT source, COUNT(*), SUM(v) FROM ('
+                                'SELECT source, value AS v FROM main.metrics WHERE tick >= ? '
+                                'UNION ALL '
+                                'SELECT source, value FROM %s.metrics WHERE tick >= ?'
+                                ') GROUP BY source ORDER BY source' % archive_schema,
+                                (op.since, op.since))
+                        else:
+                            rows = db.execute('SELECT source, COUNT(*), SUM(value) FROM metrics WHERE tick>=? '
+                                              'GROUP BY source ORDER BY source', (op.since,))
                         results.append(tuple(rows))
             except sqlite3.OperationalError as error:
                 if reason:
@@ -83,14 +250,22 @@ class MetricStore:
                 raise BatchStopped('cancelled', len(results), used)
         return tuple(results)
 
-
-_INT64_MAX = (1 << 63) - 1
-_MAX_CREDIT = 2_000_000
-_MAX_VALUE = 1_000_000_000
-_MAX_SOURCE_BYTES = 64
-_MAX_QUEUE = 32
-_MAX_BATCH_OPS = 16
-_TENANT_NAME = re.compile(r'[A-Za-z0-9_-]{1,16}')
+    @staticmethod
+    def _insert_split(db, move, op, archive_schema):
+        """Route one Record to the right file, preserving the conflict contract."""
+        _, start_tick, stop_tick = move
+        in_range = start_tick <= op.tick < stop_tick
+        # A logical key lives in exactly one file. Check both files so a
+        # duplicate raises sqlite3.IntegrityError just like the single-file
+        # contract, regardless of which file owns the key right now.
+        schema = archive_schema if in_range else 'main'
+        other = 'main' if in_range else archive_schema
+        if (db.execute('SELECT 1 FROM %s.metrics WHERE tick = ? AND source = ?' % schema,
+                       (op.tick, op.source)).fetchone()
+                or db.execute('SELECT 1 FROM %s.metrics WHERE tick = ? AND source = ?' % other,
+                              (op.tick, op.source)).fetchone()):
+            raise sqlite3.IntegrityError('UNIQUE constraint failed: metrics.tick, metrics.source')
+        db.execute('INSERT INTO %s.metrics VALUES (?, ?, ?)' % schema, (op.tick, op.source, op.value))
 
 
 @dataclass(frozen=True)
@@ -172,8 +347,13 @@ class MetricScheduler:
         self._next_job_id = 1
         self._closed = False
         with closing(sqlite3.connect(path, timeout=2)) as db, db:
-            db.execute('CREATE TABLE IF NOT EXISTS metrics (tick INTEGER NOT NULL, source TEXT NOT NULL, '
-                       'value INTEGER NOT NULL, PRIMARY KEY (tick, source))')
+            db.execute(_CREATE_METRICS_SQL)
+            try:
+                move = _load_move(db)
+            except sqlite3.OperationalError:
+                move = None
+            if move is not None:
+                raise ValueError('a registered original database cannot start a new scheduler')
 
     def add_credit(self, tenant, amount):
         """Add a positive amount to a registered tenant's balance; return it."""
