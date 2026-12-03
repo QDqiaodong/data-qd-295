@@ -5,7 +5,7 @@ import sqlite3
 import threading
 import urllib.parse
 from collections import deque
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 
 
@@ -15,6 +15,10 @@ class BatchStopped(Exception):
         self.reason = reason
         self.completed = completed
         self.callbacks = callbacks
+
+
+class _PublishIncomplete(Exception):
+    """Internal signal: activation rolled back because more keys remain."""
 
 
 @dataclass(frozen=True)
@@ -49,12 +53,41 @@ _MAX_SOURCE_BYTES = 64
 _MAX_QUEUE = 32
 _MAX_BATCH_OPS = 16
 _MAX_MOVE_LIMIT = 256
+_MAX_ALERT_KEYS = 65_536
+_MAX_ALERT_SOURCES = 128
+_MAX_SHIFT_OFFSET = 256
+_MIN_SHIFT_LIMIT = 8
 _TENANT_NAME = re.compile(r'[A-Za-z0-9_-]{1,16}')
 
 _CREATE_METRICS_SQL = ('CREATE TABLE IF NOT EXISTS metrics (tick INTEGER NOT NULL, source TEXT NOT NULL, '
                        'value INTEGER NOT NULL, PRIMARY KEY (tick, source))')
 _MOVE_TABLE_SQL = ('CREATE TABLE IF NOT EXISTS metric_move (id INTEGER PRIMARY KEY CHECK (id = 1), '
                    'archived_to TEXT NOT NULL, start_tick INTEGER NOT NULL, stop_tick INTEGER NOT NULL)')
+
+_CREATE_ALERT_SQL = (
+    'CREATE TABLE IF NOT EXISTS alert_probe (id INTEGER PRIMARY KEY CHECK (id = 1), '
+    'source TEXT NOT NULL, threshold INTEGER NOT NULL, max_gap INTEGER NOT NULL, min_span INTEGER NOT NULL)',
+    'CREATE TABLE IF NOT EXISTS clock_shift (id INTEGER PRIMARY KEY CHECK (id = 1), '
+    'start_tick INTEGER NOT NULL, stop_tick INTEGER NOT NULL, offset_tick INTEGER NOT NULL, '
+    "state TEXT NOT NULL CHECK (state IN ('staged', 'active')), active_gen INTEGER NOT NULL DEFAULT 0, "
+    'ready INTEGER NOT NULL DEFAULT 0)',
+    'CREATE TABLE IF NOT EXISTS clock_cursor (tick INTEGER NOT NULL, source TEXT NOT NULL, '
+    'PRIMARY KEY (tick, source))',
+    'CREATE TABLE IF NOT EXISTS alert_state (event_tick INTEGER NOT NULL, gen INTEGER NOT NULL, '
+    'is_high INTEGER NOT NULL, min_raw INTEGER NOT NULL, max_raw INTEGER NOT NULL, '
+    'PRIMARY KEY (event_tick, gen))',
+    'CREATE INDEX IF NOT EXISTS ix_alert_state_gen_high ON alert_state (gen, is_high, event_tick)',
+    'CREATE TABLE IF NOT EXISTS alert_segment (first_tick INTEGER NOT NULL, gen INTEGER NOT NULL, '
+    'last_tick INTEGER NOT NULL, PRIMARY KEY (first_tick, gen))',
+    'CREATE INDEX IF NOT EXISTS ix_alert_segment_gen_last ON alert_segment (gen, last_tick)',
+    'CREATE TABLE IF NOT EXISTS alert_ack (tick INTEGER NOT NULL, source TEXT NOT NULL, '
+    'PRIMARY KEY (tick, source))',
+    'CREATE TABLE IF NOT EXISTS alert_key (tick INTEGER NOT NULL, source TEXT NOT NULL, '
+    'PRIMARY KEY (tick, source))',
+    'CREATE TABLE IF NOT EXISTS alert_source (source TEXT PRIMARY KEY)',
+    'CREATE TABLE IF NOT EXISTS alert_caps (id INTEGER PRIMARY KEY CHECK (id = 1), '
+    'key_count INTEGER NOT NULL, source_count INTEGER NOT NULL)',
+)
 
 
 def _rw_uri(path):
@@ -106,6 +139,101 @@ def _validate_empty_metrics_target(target):
             existing = 0
         if existing:
             raise ValueError('target database already participates in a migration')
+
+
+def _strict_int(value):
+    """True only for genuine ints (booleans are rejected)."""
+    return type(value) is int
+
+
+def _validate_half_open(start, stop):
+    if not (_strict_int(start) and _strict_int(stop)):
+        raise ValueError('bounds must be integers')
+    if not (0 <= start < stop <= _INT64_MAX):
+        raise ValueError('require 0 <= start < stop <= 2**63-1')
+
+
+def _shift_event_tick(tick, shift):
+    """Apply the pending/active shift rule to one raw tick."""
+    start_tick, stop_tick, offset_tick = shift[0], shift[1], shift[2]
+    if start_tick <= tick < stop_tick:
+        return tick + offset_tick
+    return tick
+
+
+def _read_probe(db):
+    """Return the probe row (source, threshold, max_gap, min_span), or None."""
+    try:
+        row = db.execute('SELECT source, threshold, max_gap, min_span FROM alert_probe WHERE id = 1').fetchone()
+    except sqlite3.OperationalError:
+        return None
+    return None if row is None else tuple(row)
+
+
+def _read_shift(db):
+    """Return the clock_shift row, or None."""
+    try:
+        row = db.execute(
+            'SELECT start_tick, stop_tick, offset_tick, state, active_gen, ready '
+            'FROM clock_shift WHERE id = 1').fetchone()
+    except sqlite3.OperationalError:
+        return None
+    return None if row is None else tuple(row)
+
+
+def _probe_key_present(db, archive_schema, tick, source):
+    """Check both files for one logical (tick, source) key."""
+    if archive_schema is None:
+        return db.execute('SELECT 1 FROM metrics WHERE tick = ? AND source = ?',
+                          (tick, source)).fetchone() is not None
+    return (db.execute('SELECT 1 FROM main.metrics WHERE tick = ? AND source = ?',
+                       (tick, source)).fetchone()
+            or db.execute('SELECT 1 FROM %s.metrics WHERE tick = ? AND source = ?' % archive_schema,
+                          (tick, source)).fetchone()) is not None
+
+
+@contextmanager
+def _budgeted_transaction(db, budget):
+    """Run one budget-guarded write transaction.
+
+    Budget exhaustion raises BatchStopped('budget exhausted'); real SQLite
+    errors keep their type. Either way the transaction is rolled back so no
+    partial result of this call remains visible.
+    """
+    used = 0
+    reason = ''
+
+    def progress():
+        nonlocal used, reason
+        if used >= budget:
+            reason = 'budget exhausted'
+        else:
+            used += 1
+        return bool(reason)
+
+    # Acquire the write lock before taking any read snapshot. Otherwise a
+    # deferred transaction would freeze its snapshot at the first SELECT and
+    # miss rows committed by another writer before this transaction's first
+    # write, causing the same key to be prepared twice.
+    db.execute('BEGIN IMMEDIATE')
+    db.set_progress_handler(progress, 1)
+    try:
+        yield
+    except sqlite3.OperationalError as error:
+        db.set_progress_handler(None, 0)
+        db.rollback()
+        if reason:
+            raise BatchStopped(reason, 0, used) from error
+        raise
+    except BaseException:
+        # Includes _PublishIncomplete and any real SQLite error: never leave a
+        # partial result of this call visible to another instance.
+        db.set_progress_handler(None, 0)
+        db.rollback()
+        raise
+    finally:
+        db.set_progress_handler(None, 0)
+    db.commit()
 
 
 class MetricStore:
@@ -183,6 +311,195 @@ class MetricStore:
                 raise
         return MoveResult(len(moved), pending is None)
 
+    # ------------------------------------------------------------------
+    # Clock-shift monitoring: registration
+    # ------------------------------------------------------------------
+    def enable_alerts(self, source, *, threshold, max_gap, min_span):
+        """Register the single probe source and its alarm rule.
+
+        The library must already have a registered archive interval. The
+        probe source must have no samples yet and no probe may be enabled
+        twice; either case raises ValueError and changes nothing.
+        """
+        if not isinstance(source, str) or not source or len(source.encode('utf-8')) > _MAX_SOURCE_BYTES:
+            raise ValueError('invalid probe source')
+        if not (_strict_int(threshold) and _strict_int(max_gap) and _strict_int(min_span)):
+            raise ValueError('probe parameters must be integers (booleans rejected)')
+        if abs(threshold) > _MAX_VALUE:
+            raise ValueError('threshold must share the value range of samples')
+        if not (1 <= max_gap <= 65_536) or not (1 <= min_span <= 65_536):
+            raise ValueError('max_gap and min_span must be between 1 and 65536')
+        move = _read_move(self.path)
+        if move is None:
+            raise ValueError('an archive interval must be registered before alerts are enabled')
+        with closing(sqlite3.connect(self.path, timeout=2)) as db, db:
+            if _read_probe(db) is not None:
+                raise ValueError('a probe is already enabled for this database')
+            schema = _attach_archive(db, move[0])
+            if self._probe_source_exists(db, schema, source):
+                raise ValueError('the probe source already has raw samples')
+            for statement in _CREATE_ALERT_SQL:
+                db.execute(statement)
+            if db.execute('SELECT COUNT(*) FROM alert_caps').fetchone()[0] == 0:
+                # Seed the cap bookkeeping with every logical key and source
+                # already present across both files.
+                if schema is None:
+                    existing = db.execute('SELECT tick, source FROM metrics').fetchall()
+                else:
+                    existing = db.execute(
+                        'SELECT tick, source FROM main.metrics UNION ALL '
+                        'SELECT tick, source FROM %s.metrics' % schema).fetchall()
+                if len(existing) > _MAX_ALERT_KEYS:
+                    raise ValueError('library already holds more than 65536 metric keys')
+                db.executemany('INSERT INTO alert_key (tick, source) VALUES (?, ?)', existing)
+                sources = {row[1] for row in existing}
+                if len(sources) >= _MAX_ALERT_SOURCES:
+                    raise ValueError('library already holds the maximum number of sources')
+                db.executemany('INSERT INTO alert_source (source) VALUES (?)',
+                               ((name,) for name in sources))
+                db.execute('INSERT INTO alert_caps (id, key_count, source_count) VALUES (1, ?, ?)',
+                           (len(existing), len(sources)))
+            db.execute('INSERT INTO alert_probe (id, source, threshold, max_gap, min_span) VALUES (1, ?, ?, ?, ?)',
+                       (source, threshold, max_gap, min_span))
+
+    @staticmethod
+    def _probe_source_exists(db, schema, source):
+        if schema is None:
+            return db.execute('SELECT 1 FROM metrics WHERE source = ? LIMIT 1', (source,)).fetchone() is not None
+        return (db.execute('SELECT 1 FROM main.metrics WHERE source = ? LIMIT 1', (source,)).fetchone()
+                or db.execute('SELECT 1 FROM %s.metrics WHERE source = ? LIMIT 1' % schema,
+                              (source,)).fetchone()) is not None
+
+    # ------------------------------------------------------------------
+    # Incremental high/low timeline and maximal high segments
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _apply_monitor_state(db, event_tick, raw_tick, value, threshold, gen):
+        """Fold one probe sample into one generation's per-moment aggregates.
+
+        Returns 1 when the moment transitioned low -> high, -1 for high -> low
+        and 0 otherwise, so callers maintaining segments incrementally can react.
+        """
+        row = db.execute('SELECT is_high, min_raw, max_raw FROM alert_state '
+                         'WHERE event_tick = ? AND gen = ?', (event_tick, gen)).fetchone()
+        high = value >= threshold
+        if row is None:
+            db.execute('INSERT INTO alert_state (event_tick, gen, is_high, min_raw, max_raw) '
+                       'VALUES (?, ?, ?, ?, ?)',
+                       (event_tick, gen, 1 if high else 0, raw_tick, raw_tick))
+            # A new low moment may fall inside an already-built high segment
+            # (late or same-moment data); the segment splitter no-ops if not.
+            return 1 if high else -1
+        was_high, min_raw, max_raw = row
+        min_raw = min(min_raw, raw_tick)
+        max_raw = max(max_raw, raw_tick)
+        db.execute('UPDATE alert_state SET min_raw = ?, max_raw = ? '
+                   'WHERE event_tick = ? AND gen = ?',
+                   (min_raw, max_raw, event_tick, gen))
+        if high and not was_high:
+            db.execute('UPDATE alert_state SET is_high = 1 WHERE event_tick = ? AND gen = ?',
+                       (event_tick, gen))
+            return 1
+        if not high and was_high:
+            db.execute('UPDATE alert_state SET is_high = 0 WHERE event_tick = ? AND gen = ?',
+                       (event_tick, gen))
+            return -1
+        return 0
+
+    @staticmethod
+    def _apply_monitor_sample(db, event_tick, raw_tick, value, threshold, max_gap, gen):
+        """Fold one sample into aggregates and update that generation's segments."""
+        change = MetricStore._apply_monitor_state(db, event_tick, raw_tick, value, threshold, gen)
+        if change == 1:
+            MetricStore._seg_add_high(db, event_tick, max_gap, gen)
+        elif change == -1:
+            MetricStore._seg_break_at(db, event_tick, gen)
+
+    @staticmethod
+    def _seg_add_high(db, tick, max_gap, gen):
+        # Find any existing segment already covering this event tick; this
+        # happens when a high moment is folded out of order into a span that
+        # later insertions have already bridged. Such a tick needs no change.
+        covering = db.execute(
+            'SELECT first_tick, last_tick FROM alert_segment '
+            'WHERE gen = ? AND first_tick <= ? AND last_tick >= ?',
+            (gen, tick, tick)).fetchone()
+        if covering is not None:
+            return
+        # Two high moments connect when their distance on the event timeline
+        # does not exceed max_gap and no low event moment sits between them
+        # (the timeline fold guarantees the second condition here).
+        left = db.execute('SELECT first_tick, last_tick FROM alert_segment '
+                          'WHERE gen = ? AND last_tick < ? ORDER BY last_tick DESC LIMIT 1',
+                          (gen, tick)).fetchone()
+        right = db.execute('SELECT first_tick, last_tick FROM alert_segment '
+                           'WHERE gen = ? AND first_tick > ? ORDER BY first_tick ASC LIMIT 1',
+                           (gen, tick)).fetchone()
+        touches_left = left is not None and tick - left[1] <= max_gap
+        touches_right = right is not None and right[0] - tick <= max_gap
+        if touches_left and touches_right:
+            db.execute('UPDATE alert_segment SET last_tick = ? WHERE gen = ? AND first_tick = ?',
+                       (right[1], gen, left[0]))
+            db.execute('DELETE FROM alert_segment WHERE gen = ? AND first_tick = ?', (gen, right[0]))
+        elif touches_left:
+            db.execute('UPDATE alert_segment SET last_tick = ? WHERE gen = ? AND first_tick = ?',
+                       (tick, gen, left[0]))
+        elif touches_right:
+            db.execute('DELETE FROM alert_segment WHERE gen = ? AND first_tick = ?', (gen, right[0]))
+            db.execute('INSERT INTO alert_segment (first_tick, gen, last_tick) VALUES (?, ?, ?)',
+                       (tick, gen, right[1]))
+        else:
+            db.execute('INSERT INTO alert_segment (first_tick, gen, last_tick) VALUES (?, ?, ?)',
+                       (tick, gen, tick))
+
+    @staticmethod
+    def _rebuild_segments(db, max_gap, gen):
+        """Recompute one generation's segments from its high event moments.
+
+        This sweeps only the high moments (one alert_state row per distinct
+        moment, never one per raw sample), so its cost is bounded by the number
+        of high moments rather than the raw history.
+        """
+        db.execute('DELETE FROM alert_segment WHERE gen = ?', (gen,))
+        high_ticks = [row[0] for row in db.execute(
+            'SELECT event_tick FROM alert_state WHERE gen = ? AND is_high = 1 '
+            'ORDER BY event_tick', (gen,)).fetchall()]
+        batches = []
+        first_tick = last_tick = None
+        for event_tick in high_ticks:
+            if first_tick is None:
+                first_tick = last_tick = event_tick
+            elif event_tick - last_tick <= max_gap:
+                last_tick = event_tick
+            else:
+                batches.append((first_tick, gen, last_tick))
+                first_tick = last_tick = event_tick
+        if first_tick is not None:
+            batches.append((first_tick, gen, last_tick))
+        db.executemany('INSERT INTO alert_segment (first_tick, gen, last_tick) VALUES (?, ?, ?)',
+                       batches)
+
+    @staticmethod
+    def _seg_break_at(db, tick, gen):
+        """A low event moment at tick splits any high segment covering it.
+
+        The moment may equal a segment's first or last high moment as well as
+        an interior tick, so the segment is matched on the inclusive span.
+        """
+        row = db.execute('SELECT first_tick, last_tick FROM alert_segment '
+                         'WHERE gen = ? AND first_tick <= ? AND last_tick >= ?',
+                         (gen, tick, tick)).fetchone()
+        if row is None:
+            return
+        first_tick, last_tick = row
+        db.execute('DELETE FROM alert_segment WHERE gen = ? AND first_tick = ?', (gen, first_tick))
+        if first_tick <= tick - 1:
+            db.execute('INSERT INTO alert_segment (first_tick, gen, last_tick) VALUES (?, ?, ?)',
+                       (first_tick, gen, tick - 1))
+        if tick + 1 <= last_tick:
+            db.execute('INSERT INTO alert_segment (first_tick, gen, last_tick) VALUES (?, ?, ?)',
+                       (tick + 1, gen, last_tick))
+
     def run(self, operations, *, budget, cancel=None):
         if type(budget) is not int or budget < 1:
             raise ValueError('budget must be a positive callback count')
@@ -201,6 +518,20 @@ class MetricStore:
                 # Fails with sqlite3.Error (never creates an empty archive)
                 # before the transaction starts, so no local write remains.
                 archive_schema = _attach_archive(db, move[0])
+            probe = _read_probe(db)
+            shift = _read_shift(db)
+            if probe is not None:
+                probe_source, threshold, max_gap, min_span = probe
+                # Probe samples keep the scheduler's stricter validation.
+                for op in operations:
+                    if isinstance(op, Record) and op.source == probe_source:
+                        if (op.tick > _INT64_MAX or len(op.source.encode('utf-8')) > _MAX_SOURCE_BYTES
+                                or abs(op.value) > _MAX_VALUE):
+                            raise ValueError('invalid monitor sample')
+                caps = db.execute('SELECT key_count, source_count FROM alert_caps WHERE id = 1').fetchone()
+                key_count, source_count = caps
+                known_keys = set()
+                known_sources = set()
             results = []
             used = 0
             reason = ''
@@ -226,6 +557,9 @@ class MetricStore:
                             self._insert_split(db, move, op, archive_schema)
                         else:
                             db.execute('INSERT INTO metrics VALUES (?,?,?)', (op.tick, op.source, op.value))
+                        if probe is not None:
+                            key_count, source_count = self._post_insert_bookkeeping(
+                                db, op, probe, shift, key_count, source_count, known_keys, known_sources)
                         results.append(None)
                     else:
                         if move is not None:
@@ -248,7 +582,352 @@ class MetricStore:
                 db.set_progress_handler(None, 0)
             if cancel is not None and cancel.is_set():
                 raise BatchStopped('cancelled', len(results), used)
+            if probe is not None and any(isinstance(op, Record) for op in operations):
+                db.execute('UPDATE alert_caps SET key_count = ?, source_count = ? WHERE id = 1',
+                           (key_count, source_count))
         return tuple(results)
+
+    def _post_insert_bookkeeping(self, db, op, probe, shift, key_count, source_count,
+                                 known_keys, known_sources):
+        """Fold one inserted Record into cap, cursor and timeline bookkeeping."""
+        probe_source, threshold, max_gap, min_span = probe
+        key = (op.tick, op.source)
+        if key not in known_keys:
+            if db.execute('SELECT 1 FROM alert_key WHERE tick = ? AND source = ?', key).fetchone() is None:
+                if key_count >= _MAX_ALERT_KEYS:
+                    raise ValueError('library already holds the maximum number of metric keys')
+                db.execute('INSERT INTO alert_key (tick, source) VALUES (?, ?)', key)
+                key_count += 1
+            known_keys.add(key)
+        if op.source not in known_sources:
+            if db.execute('SELECT 1 FROM alert_source WHERE source = ?', (op.source,)).fetchone() is None:
+                if source_count >= _MAX_ALERT_SOURCES:
+                    raise ValueError('library already holds the maximum number of sources')
+                db.execute('INSERT INTO alert_source (source) VALUES (?)', (op.source,))
+                source_count += 1
+            known_sources.add(op.source)
+        if op.source != probe_source:
+            return key_count, source_count
+        if shift is None:
+            self._apply_monitor_sample(db, op.tick, op.tick, op.value, threshold, max_gap, 0)
+            return key_count, source_count
+        state, active_gen = shift[3], shift[4]
+        if state == 'active':
+            self._apply_monitor_sample(db, _shift_event_tick(op.tick, shift), op.tick,
+                                       op.value, threshold, max_gap, active_gen)
+            return key_count, source_count
+        # A staged shift: every probe sample written after staging is prepared
+        # immediately. The still-effective raw timeline (gen 0) keeps its
+        # segments maintained incrementally; the shadow aggregates (gen 1) are
+        # folded here but its segments are rebuilt once at readiness. The key is
+        # cursored so an advance step never folds the same sample twice.
+        self._apply_monitor_sample(db, op.tick, op.tick, op.value, threshold, max_gap, 0)
+        self._apply_monitor_state(db, _shift_event_tick(op.tick, shift), op.tick, op.value, threshold, 1)
+        db.execute('INSERT OR IGNORE INTO clock_cursor (tick, source) VALUES (?, ?)',
+                   (op.tick, op.source))
+        return key_count, source_count
+
+    # ------------------------------------------------------------------
+    # Read side: event samples, alarm windows, acknowledgements
+    # ------------------------------------------------------------------
+    def _open_for_monitor_read(self):
+        """Open a connection with the archive attached; fail unless enabled."""
+        probe = None
+        with closing(sqlite3.connect(self.path, timeout=2)) as db:
+            probe = _read_probe(db)
+        if probe is None:
+            raise ValueError('monitoring is not enabled for this database')
+        move = _read_move(self.path)
+        if move is None:
+            raise ValueError('monitoring requires a registered archive interval')
+        db = sqlite3.connect(self.path, timeout=2)
+        schema = _attach_archive(db, move[0])
+        return db, schema, probe, _read_shift(db)
+
+    def event_samples(self, start, stop, *, budget):
+        _validate_half_open(start, stop)
+        if not _strict_int(budget) or budget < 1:
+            raise ValueError('budget must be a positive callback count')
+        db, schema, probe, shift = self._open_for_monitor_read()
+        source = probe[0]
+        used = 0
+        reason = ''
+
+        def progress():
+            nonlocal used, reason
+            if used >= budget:
+                reason = 'budget exhausted'
+            else:
+                used += 1
+            return bool(reason)
+
+        try:
+            db.set_progress_handler(progress, 1)
+            try:
+                if schema is None:
+                    cursor = db.execute(
+                        'SELECT tick, value FROM metrics WHERE source = ? ORDER BY tick', (source,))
+                else:
+                    cursor = db.execute(
+                        'SELECT tick, value FROM main.metrics WHERE source = ? '
+                        'UNION ALL SELECT tick, value FROM %s.metrics WHERE source = ? '
+                        'ORDER BY tick' % schema, (source, source))
+                rows = cursor.fetchall()
+            except sqlite3.OperationalError as error:
+                if reason:
+                    raise BatchStopped(reason, 0, used) from error
+                raise
+            finally:
+                db.set_progress_handler(None, 0)
+        finally:
+            db.close()
+        samples = []
+        for raw_tick, value in rows:
+            event_tick = _shift_event_tick(raw_tick, shift) if shift is not None and shift[3] == 'active' \
+                else raw_tick
+            if start <= event_tick < stop:
+                samples.append((event_tick, raw_tick, value))
+        samples.sort(key=lambda item: (item[0], item[1]))
+        return tuple(samples)
+
+    def alarm_windows(self, start, stop, *, budget):
+        _validate_half_open(start, stop)
+        if not _strict_int(budget) or budget < 1:
+            raise ValueError('budget must be a positive callback count')
+        with closing(sqlite3.connect(self.path, timeout=2)) as db:
+            probe = _read_probe(db)
+            if probe is None:
+                raise ValueError('monitoring is not enabled for this database')
+            shift = _read_shift(db)
+            if shift is not None and shift[3] == 'active':
+                gen = shift[4]
+                # Only raw ticks inside the calibrated interval move; others
+                # keep their raw scale as event ticks.
+                shifted = (
+                    'SELECT CASE WHEN tick >= %d AND tick < %d THEN tick + %d ELSE tick END AS event_tick '
+                    'FROM alert_ack' % (shift[0], shift[1], shift[2]))
+            else:
+                gen = 0
+                shifted = 'SELECT tick AS event_tick FROM alert_ack'
+            min_span = probe[3]
+            used = 0
+            reason = ''
+
+            def progress():
+                nonlocal used, reason
+                if used >= budget:
+                    reason = 'budget exhausted'
+                else:
+                    used += 1
+                return bool(reason)
+
+            db.execute('BEGIN')
+            db.set_progress_handler(progress, 1)
+            try:
+                try:
+                    segments = db.execute(
+                        'SELECT first_tick, last_tick FROM alert_segment WHERE gen = ? '
+                        'ORDER BY first_tick', (gen,)).fetchall()
+                    acks = db.execute(
+                        'SELECT s.event_tick, s.is_high FROM (%s) a '
+                        'JOIN alert_state s ON s.event_tick = a.event_tick AND s.gen = ?'
+                        % shifted, (gen,)).fetchall()
+                except sqlite3.OperationalError as error:
+                    if reason:
+                        raise BatchStopped(reason, 0, used) from error
+                    raise
+                finally:
+                    db.set_progress_handler(None, 0)
+            finally:
+                db.rollback()
+        suppressed = {tick for tick, is_high in acks if is_high}
+        windows = []
+        for first_tick, last_tick in segments:
+            if last_tick - first_tick < min_span:
+                continue
+            # A segment is suppressed only while it still contains a confirmed
+            # high event moment; anchors that are currently low suppress nothing.
+            if any(first_tick <= tick <= last_tick for tick in suppressed):
+                continue
+            if start <= last_tick and first_tick < stop:
+                windows.append((first_tick, last_tick))
+        return tuple(windows)
+
+    def acknowledge(self, raw_tick, *, budget):
+        if not _strict_int(raw_tick) or raw_tick < 0 or raw_tick > _INT64_MAX:
+            raise ValueError('raw_tick must be a valid non-negative integer tick')
+        if not _strict_int(budget) or budget < 1:
+            raise ValueError('budget must be a positive callback count')
+        with closing(sqlite3.connect(self.path, timeout=2)) as db:
+            probe = _read_probe(db)
+            if probe is None:
+                raise ValueError('monitoring is not enabled for this database')
+            shift = _read_shift(db)
+            if shift is not None and shift[3] == 'active':
+                gen = shift[4]
+                event_tick = _shift_event_tick(raw_tick, shift)
+            else:
+                gen = 0
+                event_tick = raw_tick
+            source, threshold, gap, min_span = probe
+            move = _read_move(self.path)
+            schema = _attach_archive(db, move[0])
+            already_confirmed = False
+            with _budgeted_transaction(db, budget):
+                if not _probe_key_present(db, schema, raw_tick, source):
+                    raise ValueError('the raw key does not exist')
+                if db.execute('SELECT 1 FROM alert_ack WHERE tick = ? AND source = ?',
+                              (raw_tick, source)).fetchone() is not None:
+                    # Idempotent replay: no side effects, still succeeds even
+                    # when the anchor no longer qualifies for a new confirmation.
+                    already_confirmed = True
+                else:
+                    state = db.execute(
+                        'SELECT is_high FROM alert_state WHERE event_tick = ? AND gen = ?',
+                        (event_tick, gen)).fetchone()
+                    if state is None or not state[0]:
+                        raise ValueError('the key is not at a current high event moment')
+                    window = db.execute(
+                        'SELECT first_tick, last_tick FROM alert_segment WHERE gen = ? '
+                        'AND first_tick <= ? AND last_tick >= ?',
+                        (gen, event_tick, event_tick)).fetchone()
+                    if window is None or window[1] - window[0] < min_span:
+                        raise ValueError('the key is not inside a currently alarmable segment')
+                    db.execute('INSERT INTO alert_ack (tick, source) VALUES (?, ?)',
+                               (raw_tick, source))
+        return None
+
+    # ------------------------------------------------------------------
+    # Calibration lifecycle
+    # ------------------------------------------------------------------
+    def stage_clock_shift(self, start, stop, offset):
+        _validate_half_open(start, stop)
+        if not _strict_int(offset) or not -_MAX_SHIFT_OFFSET <= offset <= _MAX_SHIFT_OFFSET or offset == 0:
+            raise ValueError('offset must be a non-zero integer between -256 and 256')
+        if offset < 0 and start + offset < 0:
+            raise ValueError('the shifted interval would leave the SQLite non-negative integer range')
+        if offset > 0 and stop - 1 + offset > _INT64_MAX:
+            raise ValueError('the shifted interval would leave the SQLite integer range')
+        with closing(sqlite3.connect(self.path, timeout=2)) as db, db:
+            if _read_probe(db) is None:
+                raise ValueError('monitoring is not enabled for this database')
+            existing = _read_shift(db)
+            if existing is not None:
+                raise ValueError('a clock shift is already registered for this database')
+            db.execute(
+                'INSERT INTO clock_shift (id, start_tick, stop_tick, offset_tick, state, active_gen, ready) '
+                "VALUES (1, ?, ?, ?, 'staged', 0, 0)",
+                (start, stop, offset))
+
+    def advance_clock_shift(self, limit, *, budget):
+        if not _strict_int(limit) or not _MIN_SHIFT_LIMIT <= limit <= _MAX_MOVE_LIMIT:
+            raise ValueError('limit must be an integer between 8 and 256')
+        if not _strict_int(budget) or budget < 1:
+            raise ValueError('budget must be a positive callback count')
+        with closing(sqlite3.connect(self.path, timeout=2)) as db:
+            probe = _read_probe(db)
+            if probe is None:
+                raise ValueError('monitoring is not enabled for this database')
+            shift = _read_shift(db)
+            if shift is None:
+                raise ValueError('no clock shift is registered for this database')
+            start_tick, stop_tick, offset, state, active_gen, ready = shift
+            if state == 'active':
+                return True
+            move = _read_move(self.path)
+            schema = _attach_archive(db, move[0])
+            source, threshold, max_gap, min_span = probe
+            with _budgeted_transaction(db, budget):
+                pending = self._collect_pending_probe_keys(db, schema, source, limit)
+                capped = pending[1]
+                keys = pending[0]
+                for tick, value in keys:
+                    # A run() batch that committed between this step's snapshot
+                    # read and its write lock may have prepared this key already.
+                    # Under the IMMEDIATE lock that commit is visible now, so
+                    # skip the key instead of folding its sample twice.
+                    if db.execute('SELECT 1 FROM clock_cursor WHERE tick = ? AND source = ?',
+                                  (tick, source)).fetchone() is not None:
+                        continue
+                    self._apply_monitor_state(db, _shift_event_tick(tick, shift), tick, value, threshold, 1)
+                    db.execute('INSERT OR IGNORE INTO clock_cursor (tick, source) VALUES (?, ?)',
+                               (tick, source))
+                if not capped:
+                    # Every probe key is now folded into the shadow aggregates;
+                    # build its maximal segments in one ordered sweep.
+                    self._rebuild_segments(db, max_gap, 1)
+                    db.execute('UPDATE clock_shift SET ready = 1 WHERE id = 1')
+                    ready = True
+                else:
+                    ready = db.execute('SELECT ready FROM clock_shift WHERE id = 1').fetchone()[0]
+        return bool(ready)
+
+    @staticmethod
+    def _collect_pending_probe_keys(db, schema, source, limit):
+        """Take up to limit not-yet-cursored probe keys from both files.
+
+        Returns (rows, capped) where capped is True when further unprocessed
+        probe keys remain after this step.
+        """
+        if schema is None:
+            rows = db.execute(
+                'SELECT m.tick, m.value FROM metrics m '
+                'WHERE m.source = ? AND NOT EXISTS ('
+                'SELECT 1 FROM clock_cursor c WHERE c.tick = m.tick AND c.source = m.source) '
+                'ORDER BY m.tick LIMIT ?', (source, limit + 1)).fetchall()
+        else:
+            rows = db.execute(
+                'SELECT m.tick, m.value FROM ('
+                'SELECT tick, source, value FROM main.metrics WHERE source = ? '
+                'UNION ALL SELECT tick, source, value FROM %s.metrics WHERE source = ?'
+                ') m WHERE NOT EXISTS ('
+                'SELECT 1 FROM clock_cursor c WHERE c.tick = m.tick AND c.source = m.source) '
+                'ORDER BY m.tick LIMIT ?' % schema, (source, source, limit + 1)).fetchall()
+        capped = len(rows) > limit
+        return rows[:limit], capped
+
+    def activate_clock_shift(self, *, budget):
+        if not _strict_int(budget) or budget < 1:
+            raise ValueError('budget must be a positive callback count')
+        with closing(sqlite3.connect(self.path, timeout=2)) as db:
+            probe = _read_probe(db)
+            if probe is None:
+                raise ValueError('monitoring is not enabled for this database')
+            shift = _read_shift(db)
+            if shift is None:
+                raise ValueError('no clock shift is registered for this database')
+            start_tick, stop_tick, offset, state, active_gen, ready = shift
+            if state == 'active':
+                return True
+            if not ready:
+                return False
+            move = _read_move(self.path)
+            schema = _attach_archive(db, move[0])
+            source, threshold, max_gap, min_span = probe
+            try:
+                with _budgeted_transaction(db, budget):
+                    # Rows committed after readiness was reached are already
+                    # folded into the shadow aggregates by run(); between a
+                    # ready=True advance and the publish the contract bounds
+                    # them to a single sample. Fold any stragglers, then rebuild
+                    # the shadow segments once so the flip publishes a result
+                    # consistent with the final event timeline.
+                    keys, capped = self._collect_pending_probe_keys(db, schema, source, _MAX_MOVE_LIMIT)
+                    if capped:
+                        # The complete result cannot be published within this
+                        # call; the rollback keeps the effective rule in place.
+                        raise _PublishIncomplete()
+                    for tick, value in keys:
+                        self._apply_monitor_state(db, _shift_event_tick(tick, shift), tick, value, threshold, 1)
+                        db.execute('INSERT OR IGNORE INTO clock_cursor (tick, source) VALUES (?, ?)',
+                                   (tick, source))
+                    self._rebuild_segments(db, max_gap, 1)
+                    # Readers see the new event times and the matching alarm
+                    # eligibility through this single committed flip.
+                    db.execute("UPDATE clock_shift SET state = 'active', active_gen = 1 WHERE id = 1")
+            except _PublishIncomplete:
+                return False
+        return True
 
     @staticmethod
     def _insert_split(db, move, op, archive_schema):

@@ -100,6 +100,62 @@ archive unavailable: OperationalError
 ((('alpha', 3, 15), ('beta', 1, 2)),)
 ```
 
+## Correcting a probe's event clock while alarms keep their meaning
+
+A field probe can keep reporting samples on a skewed raw scale while the collector backfills them. `enable_alerts(source, *, threshold, max_gap, min_span)` registers one probe on an original database that already has an archive interval. Its samples continue to enter through the ordinary `run` entry point (sharing that batch's transaction and VM budget), while the store maintains, on the side, which event moments are high (every sample at the moment reaches `threshold`) and the maximal high segments they form. `alarm_windows(start, stop, *, budget)` returns the alarmable segments intersecting a half-open window, and `acknowledge(raw_tick, *, budget)` confirms the segment containing a raw key; a confirmed anchor suppresses only the segment currently containing its high moment.
+
+`stage_clock_shift(start, stop, offset)` records one pending correction without changing any visible result. `advance_clock_shift(limit, *, budget)` prepares it in steps of at most `limit` distinct raw keys and returns `ready` once the committed samples can be published; collection never has to pause, and a freshly created `MetricStore` on the same path can resume the preparation. `activate_clock_shift(*, budget)` then publishes the new event times and the matching alarm eligibility in one commit. Until activation, `event_samples` and `alarm_windows` keep using the raw scale; afterwards raw ticks inside the interval read as `raw_tick + offset`.
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from budget_db import MetricStore, Record
+
+with TemporaryDirectory() as tmp:
+    original = Path(tmp) / 'metrics.db'
+    archive = Path(tmp) / 'archive.db'
+    store = MetricStore(original)
+    MetricStore(archive)
+    store.begin_move(archive, 100, 111)
+    store.enable_alerts('north', threshold=10, max_gap=4, min_span=4)
+
+    # Two short high runs on the skewed raw scale.
+    store.run([Record(tick, 'north', 10) for tick in (100, 104, 112, 116, 120)],
+              budget=100_000)
+    print('before ack:', store.alarm_windows(0, 10_000, budget=100_000))
+    store.acknowledge(104, budget=100_000)
+    print('after ack:', store.alarm_windows(0, 10_000, budget=100_000))
+
+    # Backfill low history, then stage a -4 correction over [110, 10000).
+    store.run([Record(2000 + i, 'north', 1) for i in range(4096)], budget=10_000_000)
+    store.stage_clock_shift(110, 10_000, -4)
+
+    # Preparation is resumable from a brand-new instance on the same file.
+    resumed = MetricStore(original)
+    while not resumed.advance_clock_shift(32, budget=100_000):
+        pass  # collection may keep inserting through run() meanwhile
+
+    # Reads still follow the raw scale until the correction is published.
+    print('staged alarms:', resumed.alarm_windows(0, 10_000, budget=100_000))
+    resumed.activate_clock_shift(budget=100_000)
+
+    # The two runs merge into one segment containing the confirmed anchor,
+    # so the acknowledgement suppresses the whole thing.
+    print('published alarms:', resumed.alarm_windows(0, 10_000, budget=100_000))
+    print('event samples:', resumed.event_samples(100, 120, budget=100_000))
+```
+
+Expected output:
+
+```text
+before ack: ((100, 104), (112, 120))
+after ack: ((112, 120),)
+staged alarms: ((112, 120),)
+published alarms: ()
+event samples: ((100, 100, 10), (104, 104, 10), (108, 112, 10), (112, 116, 10), (116, 120, 10))
+```
+
 ## Run locally
 
 Requires Python 3.9+ with its standard-library SQLite module. The demo uses 256 synthetic measurements in a temporary SQLite database. An aggregation exhausts its budget after the preceding insert completes. A new connection verifies the rollback, and a retry commits a new value. The demo then schedules a 32,768-row summary across rounds: it pauses, lets a short write commit, resumes after a top-up, and prints the delivered rows, charged callbacks and peak Python memory growth.
