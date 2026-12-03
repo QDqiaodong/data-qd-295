@@ -1,8 +1,13 @@
 """Run typed metric batches with a SQLite VM progress budget."""
+import contextlib
+import hashlib
+import json
 import os
 import re
 import sqlite3
+import tempfile
 import threading
+import time
 import urllib.parse
 from collections import deque
 from contextlib import closing, contextmanager
@@ -1231,3 +1236,547 @@ class MetricScheduler:
             return outcome
         finally:
             db.close()
+
+
+# ---------------------------------------------------------------------------
+# Offline usage statements and the finance ledger
+# ---------------------------------------------------------------------------
+
+_ID_NAME = re.compile(r'[A-Za-z0-9_-]{1,32}')
+_MAX_STATEMENT_ROWS = 4_096
+# Caller-guaranteed ledger capacities (kept here as the documented contract):
+# 4096 distinct statement ids, 65536 raw keys, 128 sources, 65536 grant rows.
+_MAX_TOTAL_GRANT = 10 ** 15
+_STATEMENT_MAGIC = 1
+_LEDGER_MAGIC = 1
+
+_CREATE_STATEMENT_SQL = (
+    'CREATE TABLE statement_meta (id INTEGER PRIMARY KEY CHECK (id = 1), '
+    'magic INTEGER NOT NULL, origin TEXT NOT NULL, statement_id TEXT NOT NULL, '
+    'start_tick INTEGER NOT NULL, stop_tick INTEGER NOT NULL)',
+    'CREATE TABLE statement_source (source TEXT NOT NULL, position INTEGER NOT NULL, '
+    'PRIMARY KEY (source))',
+    'CREATE TABLE statement_metric (tick INTEGER NOT NULL, source TEXT NOT NULL, value INTEGER NOT NULL, '
+    'PRIMARY KEY (tick, source)) WITHOUT ROWID',
+    'CREATE TABLE statement_receipt (id INTEGER PRIMARY KEY CHECK (id = 1), '
+    'origin TEXT NOT NULL, statement_id TEXT NOT NULL, body_hash TEXT NOT NULL, '
+    'settled_at INTEGER NOT NULL, changes TEXT NOT NULL)',
+)
+
+_CREATE_LEDGER_SQL = (
+    'CREATE TABLE ledger_meta (id INTEGER PRIMARY KEY CHECK (id = 1), '
+    'magic INTEGER NOT NULL, origin TEXT NOT NULL, period_size INTEGER NOT NULL)',
+    'CREATE TABLE ledger_reading (tick INTEGER NOT NULL, source TEXT NOT NULL, value INTEGER NOT NULL, '
+    'PRIMARY KEY (tick, source)) WITHOUT ROWID',
+    'CREATE INDEX ix_ledger_reading_source_tick ON ledger_reading (source, tick)',
+    'CREATE TABLE ledger_grant (source TEXT NOT NULL, period INTEGER NOT NULL, granted INTEGER NOT NULL, '
+    'PRIMARY KEY (source, period)) WITHOUT ROWID',
+    'CREATE TABLE ledger_usage (source TEXT NOT NULL, period INTEGER NOT NULL, used INTEGER NOT NULL, '
+    'PRIMARY KEY (source, period)) WITHOUT ROWID',
+    'CREATE TABLE ledger_statement (origin TEXT NOT NULL, statement_id TEXT NOT NULL, '
+    'body_hash TEXT NOT NULL, settled_at INTEGER NOT NULL, changes TEXT NOT NULL, '
+    'PRIMARY KEY (origin, statement_id)) WITHOUT ROWID',
+)
+
+
+class UsageConflict(Exception):
+    """A statement disagrees with the ledger or repeats an identity with a new body."""
+
+
+class UsageLimit(Exception):
+    def __init__(self, statement_id, shortfalls):
+        super().__init__('statement %r exceeds its authorizations' % statement_id)
+        self.statement_id = statement_id
+        self.shortfalls = tuple(shortfalls)
+
+
+def _validate_identity(name):
+    if not isinstance(name, str) or _ID_NAME.fullmatch(name) is None:
+        raise ValueError('origin and statement_id must be 1..32 ASCII letters, digits, underscore or hyphen')
+
+
+def _validate_ledger_source(source):
+    if not isinstance(source, str) or not source or len(source.encode('utf-8')) > _MAX_SOURCE_BYTES:
+        raise ValueError('invalid source')
+
+
+def _canonical_body(sources, start, stop, rows):
+    """Hash the identity-independent statement body.
+
+    The body is the selected source set, both range ends and every raw
+    (tick, source, value) triple. Source order, the file's location and any
+    receipt fields are deliberately excluded.
+    """
+    payload = [sorted(sources), start, stop, sorted((tick, source, value) for tick, source, value in rows)]
+    return hashlib.sha256(
+        json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8')).hexdigest()
+
+
+def _encode_changes(changes):
+    return json.dumps([list(change) for change in changes], separators=(',', ':'))
+
+
+def _decode_changes(text):
+    return tuple(tuple(change) for change in json.loads(text))
+
+
+class UsageStatement:
+    """An issued usage statement file, independent of the originating metric library."""
+
+    def __init__(self, path):
+        self.path = os.path.abspath(os.fspath(path))
+        if not os.path.isfile(self.path):
+            raise ValueError('not a usage statement file')
+        with closing(sqlite3.connect(self.path, timeout=2)) as db:
+            row = db.execute(
+                'SELECT magic, origin, statement_id, start_tick, stop_tick '
+                'FROM statement_meta WHERE id = 1').fetchone()
+        if row is None or row[0] != _STATEMENT_MAGIC:
+            raise ValueError('not a usage statement file')
+        self.origin = row[1]
+        self.statement_id = row[2]
+        self.start = row[3]
+        self.stop = row[4]
+        with closing(sqlite3.connect(self.path, timeout=2)) as db:
+            self.sources = tuple(r[0] for r in db.execute(
+                'SELECT source FROM statement_source ORDER BY position'))
+
+    def _load_body(self, db):
+        rows = tuple(db.execute(
+            'SELECT tick, source, value FROM statement_metric ORDER BY tick, source'))
+        return rows, _canonical_body(self.sources, self.start, self.stop, rows)
+
+    def body_hash(self):
+        with closing(sqlite3.connect(self.path, timeout=2)) as db:
+            return self._load_body(db)[1]
+
+    def rows(self):
+        with closing(sqlite3.connect(self.path, timeout=2)) as db:
+            return self._load_body(db)[0]
+
+    def receipt(self):
+        """Return the settled Receipt recorded on this file, or None when unsettled."""
+        with closing(sqlite3.connect(self.path, timeout=2)) as db:
+            row = db.execute(
+                'SELECT origin, statement_id, body_hash, settled_at, changes '
+                'FROM statement_receipt WHERE id = 1').fetchone()
+        if row is None:
+            return None
+        return Receipt(row[0], row[1], row[2], row[3], _decode_changes(row[4]))
+
+
+@dataclass(frozen=True)
+class Receipt:
+    origin: str
+    statement_id: str
+    body_hash: str
+    settled_at: int
+    changes: tuple
+
+
+def _write_usage_statement(path, origin, statement_id, sources, start, stop, rows):
+    """Create the statement file at path; the caller already proved it is absent."""
+    with closing(sqlite3.connect(path, timeout=2)) as db, db:
+        for statement_sql in _CREATE_STATEMENT_SQL:
+            db.execute(statement_sql)
+        db.execute('INSERT INTO statement_meta (id, magic, origin, statement_id, start_tick, stop_tick) '
+                   'VALUES (1, ?, ?, ?, ?, ?)',
+                   (_STATEMENT_MAGIC, origin, statement_id, start, stop))
+        db.executemany('INSERT INTO statement_source (source, position) VALUES (?, ?)',
+                       ((source, index) for index, source in enumerate(sources)))
+        db.executemany('INSERT INTO statement_metric (tick, source, value) VALUES (?, ?, ?)', rows)
+
+
+def _install_budget(progress_holder):
+    def progress():
+        if progress_holder[0] >= progress_holder[1]:
+            progress_holder[2] = 'budget exhausted'
+        else:
+            progress_holder[0] += 1
+        return bool(progress_holder[2])
+    return progress
+
+
+def _budget_operational(error, holder):
+    if holder[2]:
+        raise BatchStopped(holder[2], 0, holder[0]) from error
+    raise error
+
+
+def _ensure_file_receipt(path, receipt, holder):
+    """Write a missing receipt from an independent connection; keep any matching one."""
+    with closing(sqlite3.connect(path, timeout=2)) as db:
+        db.execute('BEGIN IMMEDIATE')
+        db.set_progress_handler(_install_budget(holder), 1)
+        try:
+            existing = db.execute(
+                'SELECT origin, statement_id, body_hash, settled_at, changes '
+                'FROM statement_receipt WHERE id = 1').fetchone()
+            if existing is None:
+                db.execute('INSERT INTO statement_receipt '
+                           '(id, origin, statement_id, body_hash, settled_at, changes) '
+                           'VALUES (1, ?, ?, ?, ?, ?)',
+                           (receipt.origin, receipt.statement_id, receipt.body_hash,
+                            receipt.settled_at, _encode_changes(receipt.changes)))
+        except sqlite3.OperationalError as error:
+            db.set_progress_handler(None, 0)
+            db.rollback()
+            _budget_operational(error, holder)
+        except BaseException:
+            db.set_progress_handler(None, 0)
+            db.rollback()
+            raise
+        else:
+            db.set_progress_handler(None, 0)
+            db.commit()
+    # A brand-new connection must already be able to read the receipt.
+    with closing(sqlite3.connect(path, timeout=2)) as verify_db:
+        verify_db.set_progress_handler(_install_budget(holder), 1)
+        try:
+            row = verify_db.execute(
+                'SELECT origin, statement_id, body_hash, settled_at, changes '
+                'FROM statement_receipt WHERE id = 1').fetchone()
+        except sqlite3.OperationalError as error:
+            verify_db.set_progress_handler(None, 0)
+            _budget_operational(error, holder)
+        finally:
+            verify_db.set_progress_handler(None, 0)
+    if row is None:
+        raise UsageConflict('the receipt could not be read back from a new connection')
+    stored = Receipt(row[0], row[1], row[2], row[3], _decode_changes(row[4]))
+    if stored != receipt:
+        raise UsageConflict('the statement file already carries a different receipt')
+
+
+class UsageLedger:
+    """An independent finance ledger that settles offline usage statements."""
+
+    def __init__(self, path, origin, *, period_size):
+        _validate_identity(origin)
+        if type(period_size) is not int or not 1 <= period_size <= 65_536:
+            raise ValueError('period_size must be an integer between 1 and 65536')
+        self.path = os.path.abspath(os.fspath(path))
+        parent = os.path.dirname(self.path)
+        if not os.path.isdir(parent):
+            raise ValueError('the ledger parent directory must exist')
+        existed = os.path.exists(self.path)
+        if existed and not os.path.isfile(self.path):
+            raise ValueError('ledger path is not a file')
+        with closing(sqlite3.connect(self.path, timeout=2)) as db, db:
+            if existed and os.path.getsize(self.path) > 0:
+                row = db.execute(
+                    'SELECT magic, origin, period_size FROM ledger_meta WHERE id = 1').fetchone()
+                if row is None or row[0] != _LEDGER_MAGIC:
+                    raise ValueError('not a usage ledger file')
+                if row[1] != origin or row[2] != period_size:
+                    raise ValueError('origin and period_size must match the existing ledger')
+            else:
+                for ledger_sql in _CREATE_LEDGER_SQL:
+                    db.execute(ledger_sql)
+                db.execute('INSERT INTO ledger_meta (id, magic, origin, period_size) VALUES (1, ?, ?, ?)',
+                           (_LEDGER_MAGIC, origin, period_size))
+        self.origin = origin
+        self.period_size = period_size
+
+    def _max_period(self):
+        return _INT64_MAX // self.period_size
+
+    def grant(self, source, period, amount):
+        """Add a positive amount to one (source, period) authorization."""
+        _validate_ledger_source(source)
+        if type(period) is not int or not 0 <= period <= self._max_period():
+            raise ValueError('period must be producible from a legal tick in this ledger')
+        if type(amount) is not int or amount < 1:
+            raise ValueError('amount must be a positive integer')
+        with closing(sqlite3.connect(self.path, timeout=2)) as db, db:
+            row = db.execute('SELECT granted FROM ledger_grant WHERE source = ? AND period = ?',
+                             (source, period)).fetchone()
+            total = (row[0] if row is not None else 0) + amount
+            if total > _MAX_TOTAL_GRANT:
+                raise ValueError('cumulative authorization would exceed 10**15')
+            if row is None:
+                db.execute('INSERT INTO ledger_grant (source, period, granted) VALUES (?, ?, ?)',
+                           (source, period, amount))
+            else:
+                db.execute('UPDATE ledger_grant SET granted = ? WHERE source = ? AND period = ?',
+                           (total, source, period))
+        return None
+
+    def balance(self, source, period):
+        """Return (granted, used); missing entries read as zero."""
+        _validate_ledger_source(source)
+        if type(period) is not int or not 0 <= period <= self._max_period():
+            raise ValueError('period must be producible from a legal tick in this ledger')
+        with closing(sqlite3.connect(self.path, timeout=2)) as db:
+            granted = db.execute('SELECT granted FROM ledger_grant WHERE source = ? AND period = ?',
+                                 (source, period)).fetchone()
+            used = db.execute('SELECT used FROM ledger_usage WHERE source = ? AND period = ?',
+                              (source, period)).fetchone()
+        return (granted[0] if granted is not None else 0,
+                used[0] if used is not None else 0)
+
+    def settled(self):
+        """Return the (origin, statement_id) identities already posted, sorted."""
+        with closing(sqlite3.connect(self.path, timeout=2)) as db:
+            return tuple(db.execute(
+                'SELECT origin, statement_id FROM ledger_statement ORDER BY origin, statement_id'))
+
+    def settle(self, statement, *, budget, after_charge=None):
+        if type(budget) is not int or budget < 1:
+            raise ValueError('budget must be a positive callback count')
+        if not isinstance(statement, UsageStatement):
+            raise ValueError('statement must be a UsageStatement')
+        if statement.origin != self.origin:
+            raise ValueError('the statement origin does not match this ledger')
+        if after_charge is not None and not callable(after_charge):
+            raise ValueError('after_charge must be callable')
+
+        holder = [0, budget, '']  # used, budget, reason
+        progress = _install_budget(holder)
+
+        with closing(sqlite3.connect(statement.path, timeout=2)) as sdb:
+            sdb.set_progress_handler(progress, 1)
+            try:
+                srows, body_hash = statement._load_body(sdb)
+            except sqlite3.OperationalError as error:
+                sdb.set_progress_handler(None, 0)
+                _budget_operational(error, holder)
+            finally:
+                sdb.set_progress_handler(None, 0)
+
+        prior = None
+        receipt = None
+        with closing(sqlite3.connect(self.path, timeout=2)) as db:
+            # Lock acquisition, like the rest of the codebase, is outside the
+            # callback budget; the snapshot is taken only once the write lock
+            # is held, so no concurrent writer can change the settlement view.
+            db.execute('BEGIN IMMEDIATE')
+            db.set_progress_handler(progress, 1)
+            try:
+                prior = db.execute(
+                    'SELECT body_hash, settled_at, changes FROM ledger_statement '
+                    'WHERE origin = ? AND statement_id = ?',
+                    (statement.origin, statement.statement_id)).fetchone()
+                if prior is not None:
+                    if prior[0] != body_hash:
+                        raise UsageConflict(
+                            'statement id %r was already settled with a different body'
+                            % statement.statement_id)
+                    receipt = Receipt(statement.origin, statement.statement_id, body_hash,
+                                      prior[1], _decode_changes(prior[2]))
+                else:
+                    receipt = None
+                    change_map = {}
+                    new_keys = []
+                    for tick, source, value in srows:
+                        if type(tick) is not int or not 0 <= tick <= _INT64_MAX:
+                            raise ValueError('statement contains an illegal tick')
+                        _validate_ledger_source(source)
+                        if type(value) is not int or not 0 <= value <= _MAX_VALUE:
+                            raise ValueError('statement contains an illegal reading value')
+                        existing = db.execute(
+                            'SELECT value FROM ledger_reading WHERE tick = ? AND source = ?',
+                            (tick, source)).fetchone()
+                        if existing is not None:
+                            if existing[0] != value:
+                                raise UsageConflict(
+                                    'conflicting value for (%r, %r): ledger has %r, statement has %r'
+                                    % (tick, source, existing[0], value))
+                            continue
+                        new_keys.append((tick, source, value))
+
+                    def edge_charge(prev_value, value):
+                        return value - prev_value if value >= prev_value else value
+
+                    # A source's earliest reading anywhere (ledger or this
+                    # statement) is its single free baseline. Every later
+                    # adjacency is charged, even when it crosses a period edge.
+                    first_seen = set()
+                    for source in {item[1] for item in new_keys}:
+                        if db.execute(
+                                'SELECT 1 FROM ledger_reading WHERE source = ? LIMIT 1',
+                                (source,)).fetchone() is not None:
+                            first_seen.add(source)
+
+                    for tick, source, value in new_keys:
+                        predecessor = db.execute(
+                            'SELECT value FROM ledger_reading WHERE source = ? AND tick < ? '
+                            'ORDER BY tick DESC LIMIT 1', (source, tick)).fetchone()
+                        successor = db.execute(
+                            'SELECT tick, value FROM ledger_reading WHERE source = ? AND tick > ? '
+                            'ORDER BY tick ASC LIMIT 1', (source, tick)).fetchone()
+                        period = tick // self.period_size
+
+                        if predecessor is None:
+                            if source not in first_seen:
+                                # This is the source's global baseline: free.
+                                first_seen.add(source)
+                                if successor is not None:
+                                    # It takes over the baseline role from the
+                                    # reading that used to be the first one.
+                                    key = (source, successor[0] // self.period_size)
+                                    change_map[key] = change_map.get(key, 0) + edge_charge(
+                                        value, successor[1])
+                        else:
+                            key = (source, period)
+                            change_map[key] = change_map.get(key, 0) + edge_charge(predecessor[0], value)
+                            if successor is not None:
+                                key = (source, successor[0] // self.period_size)
+                                # The old adjacency (predecessor -> successor)
+                                # is replaced by (new -> successor).
+                                change_map[key] = change_map.get(key, 0) + (
+                                    edge_charge(value, successor[1])
+                                    - edge_charge(predecessor[0], successor[1]))
+
+                        db.execute('INSERT INTO ledger_reading (tick, source, value) VALUES (?, ?, ?)',
+                                   (tick, source, value))
+
+                    changes = tuple(sorted((source, period, delta)
+                                           for (source, period), delta in change_map.items() if delta != 0))
+
+                    # Apply the deltas before checking the final authorization
+                    # position of every affected period.
+                    for (source, period), delta in sorted(change_map.items()):
+                        if delta == 0:
+                            continue
+                        db.execute(
+                            'INSERT INTO ledger_usage (source, period, used) VALUES (?, ?, ?) '
+                            'ON CONFLICT(source, period) DO UPDATE '
+                            'SET used = ledger_usage.used + excluded.used',
+                            (source, period, delta))
+
+                    shortfalls = []
+                    for source, period in sorted(change_map):
+                        granted = db.execute(
+                            'SELECT granted FROM ledger_grant WHERE source = ? AND period = ?',
+                            (source, period)).fetchone()
+                        used = db.execute(
+                            'SELECT used FROM ledger_usage WHERE source = ? AND period = ?',
+                            (source, period)).fetchone()
+                        used_amount = used[0] if used is not None else 0
+                        granted_amount = granted[0] if granted is not None else 0
+                        if used_amount > granted_amount:
+                            shortfalls.append((source, period, used_amount - granted_amount))
+                    if shortfalls:
+                        raise UsageLimit(statement.statement_id, shortfalls)
+
+                    settled_at = time.monotonic_ns()
+                    db.execute('INSERT INTO ledger_statement '
+                               '(origin, statement_id, body_hash, settled_at, changes) '
+                               'VALUES (?, ?, ?, ?, ?)',
+                               (statement.origin, statement.statement_id, body_hash,
+                                settled_at, _encode_changes(changes)))
+                    receipt = Receipt(statement.origin, statement.statement_id, body_hash,
+                                      settled_at, changes)
+            except sqlite3.OperationalError as error:
+                db.set_progress_handler(None, 0)
+                db.rollback()
+                _budget_operational(error, holder)
+            except BaseException:
+                db.set_progress_handler(None, 0)
+                db.rollback()
+                raise
+            else:
+                db.set_progress_handler(None, 0)
+                db.commit()
+
+        # Re-delivery inside the transaction path: the first posting is
+        # authoritative; only make sure this file copy carries its receipt.
+        if prior is not None:
+            _ensure_file_receipt(statement.path, receipt, holder)
+            return statement.statement_id, receipt.changes
+
+        # The posting is now durable and readable from independent connections.
+        if after_charge is not None:
+            after_charge()
+
+        # Backfill the receipt last: a crash here leaves the posting intact, so
+        # a retry (or another copy of the file) redelivers the same receipt.
+        _ensure_file_receipt(statement.path, receipt, holder)
+        return statement.statement_id, changes
+
+
+def _issue_usage(self, origin, statement_id, sources, start, stop, destination, *, budget):
+    _validate_identity(origin)
+    _validate_identity(statement_id)
+    if not isinstance(sources, (list, tuple)) or not 1 <= len(sources) <= 8:
+        raise ValueError('sources must be a list or tuple of 1 to 8 distinct sources')
+    if len(set(sources)) != len(sources):
+        raise ValueError('sources must be distinct')
+    for source in sources:
+        _validate_ledger_source(source)
+    _validate_half_open(start, stop)
+    if type(budget) is not int or budget < 1:
+        raise ValueError('budget must be a positive callback count')
+    if not isinstance(destination, (str, bytes, os.PathLike)):
+        raise ValueError('destination must be a local file path')
+    target = os.path.abspath(os.fspath(destination))
+    parent = os.path.dirname(target)
+    if not os.path.isdir(parent):
+        raise ValueError('the destination parent directory must exist')
+    if os.path.lexists(target):
+        raise ValueError('the destination already exists')
+
+    move = _read_move(self.path)
+    placeholders = ','.join('?' for _ in sources)
+    if move is None:
+        query = ('SELECT tick, source, value FROM metrics '
+                 'WHERE tick >= ? AND tick < ? AND source IN (%s) ORDER BY tick, source' % placeholders)
+        params = (start, stop, *sources)
+    else:
+        archived_to = move[0]
+        query = ('SELECT tick, source, value FROM main.metrics '
+                 'WHERE tick >= ? AND tick < ? AND source IN (%s) '
+                 'UNION ALL '
+                 'SELECT tick, source, value FROM archive.metrics '
+                 'WHERE tick >= ? AND tick < ? AND source IN (%s) '
+                 'ORDER BY tick, source'
+                 % (placeholders, placeholders))
+        params = (start, stop, *sources, start, stop, *sources)
+
+    holder = [0, budget, '']
+    progress = _install_budget(holder)
+    with closing(sqlite3.connect(self.path, timeout=2)) as db:
+        if move is not None:
+            # A missing archive fails here, in autocommit, before any write is
+            # possible; the original SQLite error class is preserved.
+            archive_schema = _attach_archive(db, archived_to)
+            if archive_schema != 'archive':
+                query = query.replace('archive.metrics', '%s.metrics' % archive_schema)
+        db.execute('BEGIN')
+        db.set_progress_handler(progress, 1)
+        try:
+            rows = tuple(db.execute(query, params))
+        except sqlite3.OperationalError as error:
+            db.set_progress_handler(None, 0)
+            db.rollback()
+            _budget_operational(error, holder)
+        finally:
+            db.set_progress_handler(None, 0)
+        db.rollback()
+
+    if len(rows) > _MAX_STATEMENT_ROWS:
+        raise ValueError('a usage statement holds at most 4096 readings')
+    for tick, source, value in rows:
+        if type(value) is not int or not 0 <= value <= _MAX_VALUE:
+            raise ValueError('issued readings must be between 0 and 1000000000')
+
+    # Build the whole statement in a hidden sibling file, then publish it with
+    # one atomic link: a failure or a process exit can never leave a half
+    # statement at the destination, and any pre-existing file is untouched.
+    descriptor, temp_path = tempfile.mkstemp(prefix='.usage-', suffix='.tmp', dir=parent)
+    os.close(descriptor)
+    try:
+        os.unlink(temp_path)
+        _write_usage_statement(temp_path, origin, statement_id, sources, start, stop, rows)
+        os.link(temp_path, target)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temp_path)
+        raise
+    else:
+        os.unlink(temp_path)
+    return None
+
+
+MetricStore.issue_usage = _issue_usage

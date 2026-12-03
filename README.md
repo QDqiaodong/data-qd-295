@@ -156,6 +156,73 @@ published alarms: ()
 event samples: ((100, 100, 10), (104, 104, 10), (108, 112, 10), (112, 116, 10), (116, 120, 10))
 ```
 
+## Issuing offline usage statements and settling late readings
+
+`MetricStore.issue_usage(origin, statement_id, sources, start, stop, destination, *, budget)` copies the selected raw `(tick, source, value)` readings of one half-open range `[start, stop)` into a brand-new local SQLite statement file. Readings already moved to the cold archive and readings still in the original database both enter, from one committed view; readings outside the range or from unselected sources never do. The statement holds at most 4,096 readings and may be empty. The read runs under the same SQLite VM progress budget as `run`; overshooting it raises `BatchStopped` before the destination is ever created (the file is built in a hidden sibling and published with one atomic link, so a failure or a process exit can never leave a half statement or touch an existing file). `destination` must not exist yet. Re-issuing the same `(origin, statement_id)` with the same body (source set, range ends and every raw key/value; source order and file location do not matter) produces interchangeable files.
+
+`UsageStatement(path)` opens an issued file independently of the metric library; `.receipt()` returns its `Receipt` (or `None` before settlement) and `.rows()` / `.body_hash()` expose the carried readings and the canonical body hash. `UsageLedger(path, origin, *, period_size)` opens or initializes the independent finance ledger, where periods are numbered `tick // period_size`; reopening requires the same `origin` and width. `grant(source, period, amount)` adds authorization (cumulative cap 10**15) and `balance(source, period)` returns `(granted, used)` with missing entries read as zero.
+
+`ledger.settle(statement, *, budget, after_charge=None)` merges the statement's readings by `(source, tick)`: an identical key/value already posted counts once, a different value raises `UsageConflict` and posts nothing. Per source, readings sort by raw tick; the earliest is the free baseline and every later adjacent pair contributes `b.value - a.value` (or `b.value` after a reset, i.e. when `b.value < a.value`) into the period containing `b`. Backfilled late readings therefore rewire the adjacency and can move usage between periods, including negative changes. The authorization check uses the final per-period position after the whole statement is folded in; an overrun raises `UsageLimit(statement_id, shortfalls)` with the sorted `(source, period, excess)` tuples and leaves the ledger and the file's receipt untouched, so adding a grant and retrying works. A statement identity is `(origin, statement_id)`: the same identity with a changed body is a `UsageConflict`, while re-delivery of the same body returns the original receipt even after other statements changed the balances, and backfills that receipt onto whatever file copy is presented. The posting commits before the optional `after_charge()` callback runs and before the statement file's own receipt is written, so a crash or process exit in either place never undoes the posting — reopening and re-settling redelivers the first result.
+
+```python
+import shutil
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from budget_db import (MetricStore, Record, UsageLedger, UsageLimit,
+                       UsageStatement)
+
+with TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    store = MetricStore(root / 'metrics.db')
+    store.run([Record(98, 'north', 100), Record(102, 'north', 8),
+               Record(97, 'west', 90), Record(104, 'west', 8)], budget=100_000)
+
+    # Issue while the metric library is still available; the statement is then
+    # a self-contained file that finance can process fully offline.
+    first = root / 'first.db'
+    store.issue_usage('plant-A', 'first', ['north', 'west'], 97, 105,
+                      first, budget=1_000_000)
+
+    # A late backfill arrives afterwards and goes into a second statement.
+    store.run([Record(99, 'north', 3), Record(101, 'north', 4)], budget=10_000)
+    late = root / 'late.db'
+    store.issue_usage('plant-A', 'late', ['north', 'west'], 97, 105,
+                      late, budget=1_000_000)
+
+    # Finance never touches the metric library again.
+    shutil.move(str(root / 'metrics.db'), str(root / 'metrics.db.away'))
+    ledger = UsageLedger(root / 'finance.db', 'plant-A', period_size=100)
+    ledger.grant('north', 0, 2)
+    ledger.grant('north', 1, 8)
+    ledger.grant('west', 0, 11)
+    ledger.grant('west', 1, 9)
+    print(ledger.settle(UsageStatement(first), budget=1_000_000))
+
+    try:
+        ledger.settle(UsageStatement(late), budget=1_000_000)
+    except UsageLimit as error:
+        print('shortfall:', error.shortfalls)   # (('north', 0, 1),)
+
+    ledger.grant('north', 0, 1)                 # top up the missing grant
+    print(ledger.settle(UsageStatement(late), budget=1_000_000))
+    # Re-delivery (same identity and body, any file copy) returns the same
+    # receipt instead of posting the readings a second time.
+    print(ledger.settle(UsageStatement(late), budget=1_000_000)[1]
+          == UsageStatement(late).receipt().changes)
+```
+
+Expected output:
+
+```text
+('first', (('north', 1, 8), ('west', 1, 8)))
+shortfall: (('north', 0, 1),)
+('late', (('north', 0, 3), ('north', 1, -3), ('west', 0, 11), ('west', 1, 1)))
+True
+```
+
+`acceptance_walkthrough.py` runs the full scenario end to end (including the low-budget `BatchStopped`, an independent process that exits inside `after_charge`, receipt replay through a pre-settlement file copy, and a 4,096-row history settled incrementally) and prints the actual shortfalls, post-exit usage, original receipts and consumed VM callbacks.
+
 ## Run locally
 
 Requires Python 3.9+ with its standard-library SQLite module. The demo uses 256 synthetic measurements in a temporary SQLite database. An aggregation exhausts its budget after the preceding insert completes. A new connection verifies the rollback, and a retry commits a new value. The demo then schedules a 32,768-row summary across rounds: it pauses, lets a short write commit, resumes after a top-up, and prints the delivered rows, charged callbacks and peak Python memory growth.
@@ -165,6 +232,7 @@ python3 -m venv .venv
 .venv/bin/python -m pip check
 .venv/bin/python -B -m unittest -v
 .venv/bin/python -B demo.py
+.venv/bin/python -I acceptance_walkthrough.py
 ```
 
 Expected demonstration output (callback and byte counts vary with SQLite versions and query plans):
