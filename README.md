@@ -100,6 +100,82 @@ archive unavailable: OperationalError
 ((('alpha', 3, 15), ('beta', 1, 2)),)
 ```
 
+## Bucketing retired history and reclaiming raw records in rounds
+
+After the cold interval has been moved, `MetricStore.begin_retention(sources, start, stop, width, *, budget)` registers one bucketed retirement over a sub-interval `[start, stop)` of the registered move interval. `start` is the left end of the first bucket, every bucket is `width` wide (`2 <= width <= 65536`), `stop` must sit on a bucket boundary measured from `start`, and the interval holds at most 64 buckets. `sources` is the same 1–8 distinct source format as `issue_usage`; buckets with no readings for those sources are allowed. Boolean integers are rejected everywhere, and invalid arguments, a missing/unfinished move, a duplicate registration or selecting an enabled clock-shift probe all raise `ValueError`. Registration writes only the range and parameters — it never reads or deletes target readings — and returns `None`.
+
+`retention_status(*, budget)` returns a `RetentionStatus(covered_until, done)`; `covered_until` is the right end of the covered bucket prefix, advancing monotonically from `start` to `stop` and always landing on a bucket boundary. `advance_retention(limit, *, budget)` (`1 <= limit <= 256`) runs one round inside a single budget-guarded transaction and returns `RetentionResult(touched, removed, covered_until, done)` with `0 <= removed <= touched <= limit`. Each round takes up to `limit` distinct remaining raw keys of the active buckets, folds their per-source `COUNT`/`SUM` into durable `retention_bucket` rows, reclaims the raw rows from the archive `metrics` table, and advances the prefix across buckets whose first raw record has just been reclaimed (or which are empty). A round that hits a SQLite write error or exhausts the VM budget rolls back **all** of its folds, deletes and prefix progress; earlier rounds stay committed and the state is durable in the original database, so another `MetricStore` instance or process can resume. After `done`, further advances return `touched=removed=0, done=True`.
+
+The three readers switch at whole-bucket granularity for every selected source:
+
+* `run` `Record` writes whose selected source and raw tick fall in `[start, covered_until)` raise `HistoryUnavailable('sealed_write')` — this check precedes the duplicate-key check even while the bucket still has raw rows. Writes at or beyond `covered_until`, outside `[start, stop)`, or for unselected sources keep the old routing and conflict rules.
+* `Totals(since)` raises `HistoryUnavailable('inexact_totals')` when `since` falls strictly inside any covered bucket (`left < since < right`), even if that bucket still holds some raw rows or was always empty. At a bucket boundary or outside the covered buckets, `Totals` returns the exact whole-library `(source, count, sum)` result by adding the persistent bucket folds to the remaining rows of both metric files; folded keys were deleted, so no key is counted twice.
+* `issue_usage` raises `HistoryUnavailable('raw_unavailable')` (and creates no destination file) when its source set intersects the retention sources **and** its half-open range intersects `[start, covered_until)`. Non-intersecting requests still issue complete raw readings — unselected sources inside the retired time range, selected sources in not-yet-covered buckets, and requests starting at the covered upper bound — with the old range, budget and existing-file checks. Statements issued before retirement remain self-contained and can still be opened and settled offline.
+
+`HistoryUnavailable` carries `.reason` (`'sealed_write'`, `'inexact_totals'`, `'raw_unavailable'`). Through `IngestService`, a batch that raises it gets a reply `{'id', 'generation', 'status': 'history_unavailable', 'reason': ...}` with no `results`; the whole batch rolls back, the batch id stays consumed, and resending the identical original frame returns the first reply (also across a worker `reload`). An enabled probe source cannot be selected for retention, and a source registered for retention cannot later enable a probe; existing probe samples, acknowledgements and clock shifts keep working from their untouched raw keys. Retired keys still count toward the 65,536-key / 128-source business caps when alert bookkeeping is seeded after retirement.
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from budget_db import HistoryUnavailable, MetricStore, Record, Totals, UsageStatement
+
+with TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    store = MetricStore(root / 'metrics.db')
+    archive = root / 'archive.db'
+    MetricStore(archive)
+    store.run([Record(t, 'north', 1) for t in range(0, 16, 2)]
+              + [Record(2, 'south', 10), Record(4, 'south', 10)], budget=1_000_000)
+    store.begin_move(archive, 0, 16)
+    while not store.advance_move(256).done:
+        pass
+
+    store.begin_retention(['north'], 0, 8, 8, budget=1_000_000)
+    print(store.retention_status(budget=1_000_000))
+    print(store.run([Totals(1)], budget=1_000_000)[0])
+
+    print(store.advance_retention(2, budget=1_000_000))
+    try:
+        store.run([Record(1, 'north', 7)], budget=1_000_000)
+    except HistoryUnavailable as error:
+        print('backfill rejected:', error.reason)
+    try:
+        store.run([Totals(1)], budget=1_000_000)
+    except HistoryUnavailable as error:
+        print('totals rejected:', error.reason)
+
+    print(store.run([Totals(0)], budget=1_000_000)[0])
+    try:
+        store.issue_usage('plant-A', 'north03', ['north'], 0, 3,
+                          root / 'north.db', budget=1_000_000)
+    except HistoryUnavailable as error:
+        print('issuance rejected:', error.reason)
+    store.issue_usage('plant-A', 'south08', ['south'], 0, 8,
+                      root / 'south.db', budget=1_000_000)
+    print(UsageStatement(root / 'south.db').rows())
+
+    while not store.advance_retention(256, budget=1_000_000).done:
+        pass
+    print(store.run([Totals(0)], budget=4096)[0])
+```
+
+`python3 -I retention_demo.py` runs this exact example and prints:
+
+```text
+RetentionStatus(covered_until=0, done=False)
+(('north', 7, 7), ('south', 2, 20))
+RetentionResult(touched=2, removed=2, covered_until=8, done=False)
+backfill rejected: sealed_write
+totals rejected: inexact_totals
+(('north', 8, 8), ('south', 2, 20))
+issuance rejected: raw_unavailable
+((2, 'south', 10), (4, 'south', 10))
+(('north', 8, 8), ('south', 2, 20))
+```
+
+`retention_acceptance.py` runs the full operator drill from the task brief: the 8,192-row fixture with the prescribed `limit=32, budget=16_000` first round, the `north@1`/`north@8193` probes, boundary and interior Totals checkpoints, both sources' issuance decisions, offline settlement of a pre-retirement statement, an injected archive DELETE trigger producing a real `IntegrityError` with full rollback comparison, a one-round independent-process advance, a `budget=1` no-change check, a fresh-instance finish within 1,024 successful rounds, the final `budget=4096` summary, south probe reads, the stop-boundary raw request, and the held IngestService mixed-batch / replay / generation-switch scenario. `test_retention.py` covers the validation matrix, round invariants, rollback and protocol replies.
+
 ## Correcting a probe's event clock while alarms keep their meaning
 
 A field probe can keep reporting samples on a skewed raw scale while the collector backfills them. `enable_alerts(source, *, threshold, max_gap, min_span)` registers one probe on an original database that already has an archive interval. Its samples continue to enter through the ordinary `run` entry point (sharing that batch's transaction and VM budget), while the store maintains, on the side, which event moments are high (every sample at the moment reaches `threshold`) and the maximal high segments they form. `alarm_windows(start, stop, *, budget)` returns the alarmable segments intersecting a half-open window, and `acknowledge(raw_tick, *, budget)` confirms the segment containing a raw key; a confirmed anchor suppresses only the segment currently containing its high moment.
@@ -297,9 +373,14 @@ python3 -m venv .venv
 .venv/bin/python -m pip check
 .venv/bin/python -B -m unittest -v
 .venv/bin/python -B demo.py
+.venv/bin/python -I retention_demo.py
+.venv/bin/python -I retention_acceptance.py
 .venv/bin/python -I acceptance_walkthrough.py
 .venv/bin/python -I ingest_acceptance.py
 ```
+
+`python3 -B -m unittest discover` runs all 114 tests, including `test_retention.py`
+for the retention state machine, history rules and ingest protocol replies.
 
 Expected demonstration output (callback and byte counts vary with SQLite versions and query plans):
 

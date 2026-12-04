@@ -27,7 +27,8 @@ from selectors import DefaultSelector, EVENT_READ, EVENT_WRITE
 # on sys.path automatically; add it explicitly so the worker can find budget_db.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from budget_db import BatchStopped, MetricStore, Record, Totals  # noqa: E402
+from budget_db import (BatchStopped, HistoryUnavailable, MetricStore, Record,  # noqa: E402
+                       Totals)
 
 
 _INT64_MAX = (1 << 63) - 1
@@ -115,6 +116,10 @@ def _worker_main(fd, db_path, budget, trial):
                 operations = tuple(_decode_op(raw) for raw in message['ops'])
                 results = store.run(operations, budget=budget)
                 outcome = {'status': 'ok', 'results': results}
+            except HistoryUnavailable as exc:
+                # The whole batch was rolled back inside run(); the accepted
+                # id stays occupied and its reply is recorded for replays.
+                outcome = {'status': 'history_unavailable', 'reason': exc.reason}
             except BatchStopped as stopped:
                 outcome = {'status': 'budget_exhausted',
                            'completed': stopped.completed,
@@ -896,6 +901,10 @@ class IngestService:
         if status == 'ok':
             batch.payload = {'id': batch.id, 'generation': batch.generation,
                              'status': 'ok', 'results': outcome['results']}
+        elif status == 'history_unavailable':
+            batch.payload = {'id': batch.id, 'generation': batch.generation,
+                             'status': 'history_unavailable',
+                             'reason': outcome.get('reason', 'sealed_write')}
         elif status == 'budget_exhausted':
             batch.payload = {'id': batch.id, 'generation': batch.generation,
                              'status': 'budget_exhausted',

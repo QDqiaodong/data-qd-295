@@ -22,6 +22,23 @@ class BatchStopped(Exception):
         self.callbacks = callbacks
 
 
+class HistoryUnavailable(Exception):
+    """A historical range is retired and cannot be served at raw precision.
+
+    ``reason`` is one of ``sealed_write`` (a Record targets a covered bucket),
+    ``inexact_totals`` (a Totals boundary falls inside a covered bucket) or
+    ``raw_unavailable`` (an issue_usage request overlaps the covered prefix).
+    """
+
+    SEALED_WRITE = 'sealed_write'
+    INEXACT_TOTALS = 'inexact_totals'
+    RAW_UNAVAILABLE = 'raw_unavailable'
+
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason
+
+
 class _PublishIncomplete(Exception):
     """Internal signal: activation rolled back because more keys remain."""
 
@@ -36,6 +53,39 @@ class Record:
 @dataclass(frozen=True)
 class Totals:
     since: int
+
+
+@dataclass(frozen=True)
+class RetentionStatus:
+    """Persisted progress of one retention registration.
+
+    covered_until is the right end of the covered bucket prefix, always on a
+    bucket boundary and monotone from the registration start to stop. done is
+    true once the whole interval is covered and every selected-source raw row
+    in the archive range has been reclaimed.
+    """
+    covered_until: int
+    done: bool
+
+
+@dataclass(frozen=True)
+class RetentionResult:
+    """Outcome of one advance_retention() round."""
+    touched: int
+    removed: int
+    covered_until: int
+    done: bool
+
+
+@dataclass(frozen=True)
+class _RetentionView:
+    start: int
+    stop: int
+    width: int
+    bucket_count: int
+    covered_until: int
+    done: bool
+    sources: tuple
 
 
 @dataclass(frozen=True)
@@ -58,6 +108,11 @@ _MAX_SOURCE_BYTES = 64
 _MAX_QUEUE = 32
 _MAX_BATCH_OPS = 16
 _MAX_MOVE_LIMIT = 256
+_MAX_RETENTION_SOURCES = 8
+_MIN_RETENTION_WIDTH = 2
+_MAX_RETENTION_WIDTH = 65_536
+_MAX_RETENTION_BUCKETS = 64
+_MAX_RETENTION_LIMIT = 256
 _MAX_ALERT_KEYS = 65_536
 _MAX_ALERT_SOURCES = 128
 _MAX_SHIFT_OFFSET = 256
@@ -68,6 +123,24 @@ _CREATE_METRICS_SQL = ('CREATE TABLE IF NOT EXISTS metrics (tick INTEGER NOT NUL
                        'value INTEGER NOT NULL, PRIMARY KEY (tick, source))')
 _MOVE_TABLE_SQL = ('CREATE TABLE IF NOT EXISTS metric_move (id INTEGER PRIMARY KEY CHECK (id = 1), '
                    'archived_to TEXT NOT NULL, start_tick INTEGER NOT NULL, stop_tick INTEGER NOT NULL)')
+
+_CREATE_RETENTION_SQL = (
+    'CREATE TABLE IF NOT EXISTS retention_meta (id INTEGER PRIMARY KEY CHECK (id = 1), '
+    'start_tick INTEGER NOT NULL, stop_tick INTEGER NOT NULL, width INTEGER NOT NULL, '
+    'bucket_count INTEGER NOT NULL, covered_until INTEGER NOT NULL, done INTEGER NOT NULL DEFAULT 0)',
+    'CREATE TABLE IF NOT EXISTS retention_source (source TEXT NOT NULL, position INTEGER NOT NULL, '
+    'PRIMARY KEY (source))',
+    # Persistent per-bucket/per-source folds of already reclaimed keys: each
+    # row is the exact count and sum of the processed subset of that bucket.
+    'CREATE TABLE IF NOT EXISTS retention_bucket (bucket_index INTEGER NOT NULL, source TEXT NOT NULL, '
+    'cnt INTEGER NOT NULL, total INTEGER NOT NULL, '
+    'PRIMARY KEY (bucket_index, source))',
+    # Per-bucket lifecycle: started flips once the first raw key of the
+    # bucket has been reclaimed (the bucket may then enter the covered
+    # prefix while sibling raw rows are cleaned in later rounds).
+    'CREATE TABLE IF NOT EXISTS retention_bucket_state (bucket_index INTEGER PRIMARY KEY, '
+    'started INTEGER NOT NULL DEFAULT 0, exact INTEGER NOT NULL DEFAULT 0)',
+)
 
 _CREATE_ALERT_SQL = (
     'CREATE TABLE IF NOT EXISTS alert_probe (id INTEGER PRIMARY KEY CHECK (id = 1), '
@@ -127,6 +200,61 @@ def _read_move(path):
             return _load_move(db)
         except sqlite3.OperationalError:
             return None
+
+
+def _load_retention_view(db):
+    """Return the persisted retention registration, or None when absent.
+
+    A missing retention_meta table means retention was never registered.
+    A budget interrupt or any other SQLite error is not swallowed here.
+    """
+    try:
+        row = db.execute(
+            'SELECT start_tick, stop_tick, width, bucket_count, covered_until, done '
+            'FROM retention_meta WHERE id = 1').fetchone()
+    except sqlite3.OperationalError as error:
+        if 'no such table: retention_meta' in str(error):
+            return None
+        raise
+    if row is None:
+        return None
+    sources = tuple(item[0] for item in db.execute(
+        'SELECT source FROM retention_source ORDER BY position'))
+    return _RetentionView(row[0], row[1], row[2], row[3], row[4], bool(row[5]), sources)
+
+
+def _retention_bucket_index(view, tick):
+    return (tick - view.start) // view.width
+
+
+def _retention_covers_tick(view, tick):
+    """True when tick belongs to a bucket already in the covered prefix."""
+    return view.start <= tick < view.covered_until
+
+
+def _retention_request_blocked(view, sources, start, stop):
+    """True when an issue_usage request overlaps the covered prefix.
+
+    The source sets must intersect and the half-open request interval
+    [start, stop) must intersect [view.start, view.covered_until). The
+    prefix is empty (covered_until == start) right after registration.
+    """
+    if not (set(sources) & set(view.sources)):
+        return False
+    return max(start, view.start) < min(stop, view.covered_until)
+
+
+def _retention_totals_sql(archive_schema):
+    """Exact merged summary: live raw rows from both files plus bucket folds."""
+    return (
+        'SELECT source, SUM(c), SUM(s) FROM ('
+        'SELECT source, 1 AS c, value AS s FROM main.metrics WHERE tick >= ? '
+        'UNION ALL '
+        'SELECT source, 1, value FROM %s.metrics WHERE tick >= ? '
+        'UNION ALL '
+        'SELECT source, cnt, total FROM retention_bucket '
+        'WHERE bucket_index < ? AND ? + bucket_index * ? >= ?'
+        ') GROUP BY source ORDER BY source' % archive_schema)
 
 
 def _validate_empty_metrics_target(target):
@@ -317,6 +445,195 @@ class MetricStore:
         return MoveResult(len(moved), pending is None)
 
     # ------------------------------------------------------------------
+    # Retention bucketing and round-wise raw reclamation
+    # ------------------------------------------------------------------
+    def begin_retention(self, sources, start, stop, width, *, budget):
+        """Register bucketed retention of a sub-interval of the cold move.
+
+        Saves only the range, bucket width and selected sources; no raw
+        reading is summarized or reclaimed here. Returns None on success.
+        Raises ValueError for bad arguments, a layout that cannot host
+        retention, a duplicate registration or a selected probe source.
+        """
+        if not _strict_int(budget) or budget < 1:
+            raise ValueError('budget must be a positive callback count')
+        if not isinstance(sources, (list, tuple)) or not 1 <= len(sources) <= _MAX_RETENTION_SOURCES:
+            raise ValueError('sources must be a list or tuple of 1 to 8 distinct sources')
+        if len(set(sources)) != len(sources):
+            raise ValueError('sources must be distinct')
+        for source in sources:
+            _validate_ledger_source(source)
+        if not (_strict_int(start) and _strict_int(stop) and _strict_int(width)):
+            raise ValueError('retention bounds and width must be integers (booleans rejected)')
+        if not (0 <= start < stop <= _INT64_MAX):
+            raise ValueError('require 0 <= start < stop <= 2**63-1')
+        if not (_MIN_RETENTION_WIDTH <= width <= _MAX_RETENTION_WIDTH):
+            raise ValueError('width must be an integer between 2 and 65536')
+        span = stop - start
+        if span % width != 0:
+            raise ValueError('stop must lie on a bucket boundary measured from start')
+        bucket_count = span // width
+        if bucket_count > _MAX_RETENTION_BUCKETS:
+            raise ValueError('the retention interval may hold at most 64 buckets')
+
+        move = _read_move(self.path)
+        if move is None:
+            raise ValueError('a cold interval must be registered with begin_move before retention')
+        archived_to, move_start, move_stop = move
+        if not (move_start <= start and stop <= move_stop):
+            raise ValueError('[start, stop) must be a sub-interval of the moved cold interval')
+
+        with closing(sqlite3.connect(self.path, timeout=2)) as db:
+            with _budgeted_transaction(db, budget):
+                if _load_retention_view(db) is not None:
+                    raise ValueError('retention is already registered for this database')
+                # The move is complete exactly when no in-range key remains in
+                # the original database (same criterion as advance_move.done).
+                pending = db.execute(
+                    'SELECT 1 FROM main.metrics WHERE tick >= ? AND tick < ? LIMIT 1',
+                    (move_start, move_stop)).fetchone()
+                if pending is not None:
+                    raise ValueError('the cold interval has not finished moving')
+                probe = _read_probe(db)
+                if probe is not None and probe[0] in sources:
+                    raise ValueError('an enabled clock-shift probe source cannot be retained')
+                for statement in _CREATE_RETENTION_SQL:
+                    db.execute(statement)
+                db.execute(
+                    'INSERT INTO retention_meta (id, start_tick, stop_tick, width, '
+                    'bucket_count, covered_until, done) VALUES (1, ?, ?, ?, ?, ?, 0)',
+                    (start, stop, width, bucket_count, start))
+                db.executemany(
+                    'INSERT INTO retention_source (source, position) VALUES (?, ?)',
+                    ((source, position) for position, source in enumerate(sources)))
+        return None
+
+    def retention_status(self, *, budget):
+        """Return a RetentionStatus(covered_until, done) for the registration."""
+        if not _strict_int(budget) or budget < 1:
+            raise ValueError('budget must be a positive callback count')
+        with closing(sqlite3.connect(self.path, timeout=2)) as db:
+            with _budgeted_transaction(db, budget):
+                view = _load_retention_view(db)
+                if view is None:
+                    raise ValueError('no retention is registered for this database')
+                status = RetentionStatus(covered_until=view.covered_until, done=view.done)
+        return status
+
+    def advance_retention(self, limit, *, budget):
+        """Fold up to limit raw keys of the active bucket into persistent
+        per-source bucket counts/sums, reclaim their raw rows and advance the
+        covered bucket prefix. One transaction per round: any SQLite write
+        error or budget exhaustion rolls the whole round back.
+        """
+        if type(limit) is not int or not 1 <= limit <= _MAX_RETENTION_LIMIT:
+            raise ValueError('limit must be an integer between 1 and 256')
+        if not _strict_int(budget) or budget < 1:
+            raise ValueError('budget must be a positive callback count')
+        move = _read_move(self.path)
+        if move is None:
+            raise ValueError('a cold interval must be registered before retention advances')
+        archived_to = move[0]
+        outcome = None
+        with closing(sqlite3.connect(self.path, timeout=2)) as db:
+            # ATTACH happens in autocommit: a missing archive fails here with
+            # sqlite3.OperationalError before any write is possible and never
+            # creates an empty archive.
+            schema = _attach_archive(db, archived_to)
+            with _budgeted_transaction(db, budget):
+                view = _load_retention_view(db)
+                if view is None:
+                    raise ValueError('no retention is registered for this database')
+                if view.done:
+                    outcome = RetentionResult(0, 0, view.stop, True)
+                else:
+                    outcome = self._advance_retention_round(db, schema, view, limit)
+        return outcome
+
+    def _advance_retention_round(self, db, schema, view, limit):
+        """Run one retention round inside the caller's budgeted transaction."""
+        start, stop, width = view.start, view.stop, view.width
+        sources = view.sources
+        placeholders = ','.join('?' for _ in sources)
+
+        # All retention target keys live in the archive: the cold move is
+        # complete and every write inside the move interval is routed there.
+        keys = db.execute(
+            'SELECT tick, source, value FROM %s.metrics '
+            'WHERE tick >= ? AND tick < ? AND source IN (%s) '
+            'ORDER BY tick, source LIMIT ?' % (schema, placeholders),
+            (start, stop, *sources, limit)).fetchall()
+        touched = len(keys)
+        removed = 0
+        folds = {}
+        touched_buckets = set()
+        for tick, source, value in keys:
+            bucket_index = _retention_bucket_index(view, tick)
+            touched_buckets.add(bucket_index)
+            aggregate = folds.get((bucket_index, source))
+            if aggregate is None:
+                aggregate = [0, 0]
+                folds[(bucket_index, source)] = aggregate
+            aggregate[0] += 1
+            aggregate[1] += value
+            cursor = db.execute(
+                'DELETE FROM %s.metrics WHERE tick = ? AND source = ?' % schema,
+                (tick, source))
+            removed += cursor.rowcount if isinstance(cursor.rowcount, int) and cursor.rowcount > 0 else 1
+
+        # Persist the folded subset as the bucket's durable count and sum.
+        for (bucket_index, source), (count, total) in folds.items():
+            db.execute(
+                'INSERT INTO retention_bucket (bucket_index, source, cnt, total) '
+                'VALUES (?, ?, ?, ?) ON CONFLICT(bucket_index, source) DO UPDATE SET '
+                'cnt = retention_bucket.cnt + excluded.cnt, '
+                'total = retention_bucket.total + excluded.total',
+                (bucket_index, source, count, total))
+        for bucket_index in touched_buckets:
+            db.execute(
+                'INSERT INTO retention_bucket_state (bucket_index, started, exact) VALUES (?, 1, 0) '
+                'ON CONFLICT(bucket_index) DO UPDATE SET started = 1',
+                (bucket_index,))
+
+        # Advance the covered prefix across bucket boundaries. A bucket enters
+        # the prefix once its first raw record has been reclaimed (its fold is
+        # durable and the remaining rows still participate in boundary totals)
+        # or when it has no selected-source raw rows at all (its exact result
+        # is the persisted zero/aggregate state).
+        covered_until = view.covered_until
+        while covered_until < stop:
+            bucket_index = (covered_until - start) // width
+            bucket_right = covered_until + width
+            state = db.execute(
+                'SELECT started FROM retention_bucket_state WHERE bucket_index = ?',
+                (bucket_index,)).fetchone()
+            remaining = db.execute(
+                'SELECT 1 FROM %s.metrics WHERE tick >= ? AND tick < ? AND source IN (%s) LIMIT 1'
+                % (schema, placeholders),
+                (covered_until, bucket_right, *sources)).fetchone()
+            if state is not None and state[0]:
+                covered_until = bucket_right
+                continue
+            if remaining is None:
+                db.execute(
+                    'INSERT INTO retention_bucket_state (bucket_index, started, exact) VALUES (?, 1, 1) '
+                    'ON CONFLICT(bucket_index) DO UPDATE SET started = 1, exact = 1',
+                    (bucket_index,))
+                covered_until = bucket_right
+                continue
+            break
+
+        remaining_any = db.execute(
+            'SELECT 1 FROM %s.metrics WHERE tick >= ? AND tick < ? AND source IN (%s) LIMIT 1'
+            % (schema, placeholders),
+            (start, stop, *sources)).fetchone()
+        done = remaining_any is None and covered_until == stop
+        db.execute('UPDATE retention_meta SET covered_until = ?, done = ? WHERE id = 1',
+                   (covered_until, 1 if done else 0))
+        return RetentionResult(touched=touched, removed=removed,
+                               covered_until=covered_until, done=done)
+
+    # ------------------------------------------------------------------
     # Clock-shift monitoring: registration
     # ------------------------------------------------------------------
     def enable_alerts(self, source, *, threshold, max_gap, min_span):
@@ -340,6 +657,9 @@ class MetricStore:
         with closing(sqlite3.connect(self.path, timeout=2)) as db, db:
             if _read_probe(db) is not None:
                 raise ValueError('a probe is already enabled for this database')
+            retention = _load_retention_view(db)
+            if retention is not None and source in retention.sources:
+                raise ValueError('the source is selected for retention and cannot enable a probe')
             schema = _attach_archive(db, move[0])
             if self._probe_source_exists(db, schema, source):
                 raise ValueError('the probe source already has raw samples')
@@ -354,16 +674,27 @@ class MetricStore:
                     existing = db.execute(
                         'SELECT tick, source FROM main.metrics UNION ALL '
                         'SELECT tick, source FROM %s.metrics' % schema).fetchall()
-                if len(existing) > _MAX_ALERT_KEYS:
+                # Keys already reclaimed by retention live only in the
+                # persistent bucket folds; they still count toward the
+                # 65536-key / 128-source business caps.
+                retired_key_count = 0
+                retired_sources = set()
+                if retention is not None:
+                    retired_key_count = db.execute(
+                        'SELECT COALESCE(SUM(cnt), 0) FROM retention_bucket').fetchone()[0]
+                    retired_sources = {row[0] for row in db.execute(
+                        'SELECT DISTINCT source FROM retention_bucket')}
+                total_keys = len(existing) + retired_key_count
+                if total_keys > _MAX_ALERT_KEYS:
                     raise ValueError('library already holds more than 65536 metric keys')
                 db.executemany('INSERT INTO alert_key (tick, source) VALUES (?, ?)', existing)
-                sources = {row[1] for row in existing}
+                sources = {row[1] for row in existing} | retired_sources
                 if len(sources) >= _MAX_ALERT_SOURCES:
                     raise ValueError('library already holds the maximum number of sources')
                 db.executemany('INSERT INTO alert_source (source) VALUES (?)',
                                ((name,) for name in sources))
                 db.execute('INSERT INTO alert_caps (id, key_count, source_count) VALUES (1, ?, ?)',
-                           (len(existing), len(sources)))
+                           (total_keys, len(sources)))
             db.execute('INSERT INTO alert_probe (id, source, threshold, max_gap, min_span) VALUES (1, ?, ?, ?, ?)',
                        (source, threshold, max_gap, min_span))
 
@@ -556,8 +887,17 @@ class MetricStore:
             db.execute('BEGIN IMMEDIATE' if any(isinstance(op, Record) for op in operations) else 'BEGIN')
             db.set_progress_handler(progress, 1)
             try:
+                # The retention view, the bucket folds and the raw rows read
+                # below share this transaction's snapshot (and, for write
+                # batches, the batch's own prior inserts).
+                retention = _load_retention_view(db)
                 for op in operations:
                     if isinstance(op, Record):
+                        if (retention is not None and op.source in retention.sources
+                                and _retention_covers_tick(retention, op.tick)):
+                            # This precedes the duplicate-key check: a sealed
+                            # bucket stays sealed even while raw rows remain.
+                            raise HistoryUnavailable(HistoryUnavailable.SEALED_WRITE)
                         if move is not None:
                             self._insert_split(db, move, op, archive_schema)
                         else:
@@ -567,7 +907,18 @@ class MetricStore:
                                 db, op, probe, shift, key_count, source_count, known_keys, known_sources)
                         results.append(None)
                     else:
-                        if move is not None:
+                        if retention is not None:
+                            covered_count = (retention.covered_until - retention.start) // retention.width
+                            for index in range(covered_count):
+                                left = retention.start + index * retention.width
+                                right = left + retention.width
+                                if left < op.since < right:
+                                    raise HistoryUnavailable(HistoryUnavailable.INEXACT_TOTALS)
+                            rows = db.execute(
+                                _retention_totals_sql(archive_schema),
+                                (op.since, op.since, covered_count,
+                                 retention.start, retention.width, op.since))
+                        elif move is not None:
                             rows = db.execute(
                                 'SELECT source, COUNT(*), SUM(v) FROM ('
                                 'SELECT source, value AS v FROM main.metrics WHERE tick >= ? '
@@ -1746,6 +2097,13 @@ def _issue_usage(self, origin, statement_id, sources, start, stop, destination, 
         db.execute('BEGIN')
         db.set_progress_handler(progress, 1)
         try:
+            retention = _load_retention_view(db)
+            if retention is not None and _retention_request_blocked(
+                    retention, sources, start, stop):
+                # The check precedes the raw read and the statement file
+                # build, so no destination file can appear for a blocked
+                # request.
+                raise HistoryUnavailable(HistoryUnavailable.RAW_UNAVAILABLE)
             rows = tuple(db.execute(query, params))
         except sqlite3.OperationalError as error:
             db.set_progress_handler(None, 0)
