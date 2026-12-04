@@ -223,6 +223,71 @@ True
 
 `acceptance_walkthrough.py` runs the full scenario end to end (including the low-budget `BatchStopped`, an independent process that exits inside `after_charge`, receipt replay through a pre-settlement file copy, and a 4,096-row history settled incrementally) and prints the actual shortfalls, post-exit usage, original receipts and consumed VM callbacks.
 
+## Replacing the worker generation without dropping collector connections
+
+`IngestService(path, socket_path, *, budget)` (in `metric_ingest.py`) serves the metric library over a local Unix domain stream socket using UTF-8 JSON lines. Up to four collectors register with a first frame `{"client": "<name>"}`; afterwards each batch frame is `{"id": <n>, "ops": [...]}` with 1–16 `record` / `totals` operations, each frame at most 4,096 bytes including its newline. Every accepted batch runs exactly once through `MetricStore.run` inside an **independent worker process**, charged against that generation's VM-callback budget. Replies carry `id`, `generation` and `status` (`ok` with `results`, or `budget_exhausted` / `sqlite_error`); each connection keeps its last four accepted frames and replies, so resending an identical frame returns the original answer without re-executing.
+
+`reload(*, budget, trial_exit=False)` starts a candidate worker that first proves it can open the current logical library — including a registered cold archive — before it may take over. The rehearsal mode makes the candidate report readiness and then exit with code 73 through the normal `candidate_exit` branch, leaving the original generation, every in-flight byte and every undelivered reply intact. A real switch returns only once the new generation owns acceptance and the old worker process has actually exited and been reaped. `hold_reply` / `release_reply` pause a specific batch's answer for drills, and `observe()` reports the live generation, worker pid and, per client, the received `fragment_bytes` and any `held_id`. `close()` (idempotent) closes collector connections, removes the socket path and terminates the workers it started.
+
+```python
+import json
+import socket
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from budget_db import MetricStore, Record
+from metric_ingest import IngestService
+
+
+def line(sock, obj=None):
+    if obj is not None:
+        sock.sendall((json.dumps(obj) + '\n').encode())
+    data = b''
+    while not data.endswith(b'\n'):
+        data += sock.recv(4096)
+    return json.loads(data)
+
+
+with TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    MetricStore(root / 'metrics.db').run(
+        [Record(1, 'north', 10)], budget=100_000)
+    service = IngestService(root / 'metrics.db', str(root / 'ingest.sock'),
+                            budget=100_000)
+    collector = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    collector.connect(str(root / 'ingest.sock'))
+    try:
+        print(line(collector, {'client': 'north'}))
+        print(line(collector, {'id': 1,
+                               'ops': [{'op': 'totals', 'since': 0}]}))
+
+        # Rehearse a failing handoff: the candidate exits 73, generation 1
+        # keeps serving this same connection.
+        print(service.reload(budget=512, trial_exit=True))
+
+        # Real handoff: a new independent process takes over at budget 512.
+        print(service.reload(budget=512))
+        print(service.observe())
+        print(line(collector, {'id': 2,
+                               'ops': [{'op': 'totals', 'since': 0}]}))
+    finally:
+        collector.close()
+        service.close()
+```
+
+Expected output (process ids vary; the second totals reply reports the new generation):
+
+```text
+{'status': 'connected'}
+{'id': 1, 'generation': 1, 'status': 'ok', 'results': [[['north', 1, 10]]]}
+{'status': 'candidate_exit', 'generation': 1, 'candidate_pid': ..., 'exit_code': 73}
+{'status': 'switched', 'generation': 2, 'worker_pid': ..., 'retired_pid': ...}
+{'generation': 2, 'worker_pid': ..., 'clients': OrderedDict([('north', {'fragment_bytes': 0, 'held_id': None})])}
+{'id': 2, 'generation': 2, 'status': 'ok', 'results': [[['north', 1, 10]]]}
+```
+
+`ingest_acceptance.py` runs the full operator drill end to end: a cold/hot library, a held reply, a half frame carried across a real generation switch, the rehearsed code-73 candidate exit, cross-generation ordered replies (`ok` then `budget_exhausted` with the completed/callback counts), replay and `id_conflict`, a real `IntegrityError`, and a `frame_too_large` connection that leaves the other collectors working.
+
 ## Run locally
 
 Requires Python 3.9+ with its standard-library SQLite module. The demo uses 256 synthetic measurements in a temporary SQLite database. An aggregation exhausts its budget after the preceding insert completes. A new connection verifies the rollback, and a retry commits a new value. The demo then schedules a 32,768-row summary across rounds: it pauses, lets a short write commit, resumes after a top-up, and prints the delivered rows, charged callbacks and peak Python memory growth.
@@ -233,6 +298,7 @@ python3 -m venv .venv
 .venv/bin/python -B -m unittest -v
 .venv/bin/python -B demo.py
 .venv/bin/python -I acceptance_walkthrough.py
+.venv/bin/python -I ingest_acceptance.py
 ```
 
 Expected demonstration output (callback and byte counts vary with SQLite versions and query plans):
